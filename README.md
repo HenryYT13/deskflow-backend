@@ -136,3 +136,13 @@ Tất cả lệnh điều khiển Focus Mode đã được gom về nhóm lệnh
 - `GET /api/app/control/notes` / `POST` / `DELETE /<id>` — Quản lý giấy nhớ đồng bộ.
 - `GET /api/app/control/alarms` / `POST` / `DELETE /<id>` — Quản lý báo thức.
 - `POST /api/app/control/melody/play` — Phát bản nhạc melody trên ESP32.
+
+### Donations (SePay bank-transfer verification)
+
+- `POST /api/donations` — creates a pending donation using an integer `amount_vnd`, optional `donor_name`/`message`, and `anonymous`.
+- `GET /api/donations/{id}` — returns server-authoritative status and, while pending, server-generated transfer instructions.
+- `POST /api/donations/history` — accepts a caller-held list of donation IDs and returns only their public status records.
+- `GET /api/donations/statistics` — returns aggregate verified-donation totals.
+- `POST /api/webhooks/sepay/donations` — SePay HMAC webhook. It reads the raw body, verifies `X-SePay-Signature` and `X-SePay-Timestamp`, and accepts an exact incoming VND amount exactly once per provider transaction ID.
+
+Set `SEPAY_DONATION_WEBHOOK_SECRET`, `SEPAY_DONATION_ACCOUNT`, and `SEPAY_DONATION_BANK` from the deployment environment; never put them in source control. Use SePay Test mode and a simulated transaction before registering a live webhook. A payment is displayed as complete only after this backend processes a valid webhook.
