@@ -1,4 +1,5 @@
 import os
+import asyncio
 import shutil
 import tempfile
 import unittest
@@ -51,6 +52,12 @@ class TestAppRoutesCentralControl(AioHTTPTestCase):
         station_control.set_mqtt_client(self.mock_mqtt)
 
         app = create_app(self.service)
+        self.restart_requests = []
+
+        async def restart_callback():
+            self.restart_requests.append(True)
+
+        app["restart_callback"] = restart_callback
         return app
 
     async def asyncTearDown(self):
@@ -120,6 +127,25 @@ class TestAppRoutesCentralControl(AioHTTPTestCase):
         self.assertEqual(settings.get("darkmode_mode"), "scheduled")
         self.assertEqual(settings.get("darkmode_start"), "22:00")
         self.assertEqual(settings.get("darkmode_end"), "06:00")
+
+    async def test_service_restart_requires_control_scope(self):
+        focus_token = await self._create_token(scopes=["focus"])
+        denied = await self.client.post(
+            "/api/app/control/system/restart",
+            headers={"Authorization": f"Bearer {focus_token}"},
+        )
+        self.assertEqual(denied.status, 403)
+        self.assertFalse(self.restart_requests)
+
+        control_token = await self._create_token(scopes=["focus", "control"])
+        allowed = await self.client.post(
+            "/api/app/control/system/restart",
+            headers={"Authorization": f"Bearer {control_token}"},
+        )
+        self.assertEqual(allowed.status, 200)
+        self.assertEqual((await allowed.json())["status"], "restart_scheduled")
+        await asyncio.sleep(0)
+        self.assertEqual(self.restart_requests, [True])
 
     async def test_notes_crud_and_dual_schema(self):
         token = await self._create_token(scopes=["focus", "control"])

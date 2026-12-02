@@ -30,6 +30,12 @@ logger = logging.getLogger("DeskFlow.AppAPI")
 UUID_REGEX = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
+async def restart_process_soon() -> None:
+    """Return the HTTP response before systemd restarts this process."""
+    await asyncio.sleep(0.75)
+    os._exit(1)
+
+
 def require_scope(device: Dict[str, Any], required_scope: str) -> None:
     scopes = device.get("scopes", ["focus"])
     if required_scope not in scopes:
@@ -73,6 +79,13 @@ class AppApiHandler:
             "service": "deskflow-unified-backend",
             "version": "2.4.1"
         })
+
+    async def handle_service_restart(self, request: web.Request) -> web.Response:
+        device = await self._authenticate(request, required_scope="control")
+        callback = request.app.get("restart_callback", restart_process_soon)
+        logger.warning("[System] Restart requested by device_id=%s", device.get("device_id"))
+        asyncio.create_task(callback())
+        return web.json_response({"success": True, "status": "restart_scheduled"})
 
     # --- Donations ---
     async def handle_donation_create(self, request: web.Request) -> web.Response:
@@ -2043,6 +2056,9 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
 
     # Local Admin (Loopback only)
     app.router.add_post("/api/app/admin/pairing/generate", handler.handle_admin_generate_pairing_code)
+
+    # Explicit control-scope action. systemd restarts this process after response.
+    app.router.add_post("/api/app/control/system/restart", handler.handle_service_restart)
 
     # Control / Alarm & Buzz
     app.router.add_get("/api/app/control/alarm/active", handler.handle_alarm_active)
