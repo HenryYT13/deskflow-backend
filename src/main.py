@@ -601,12 +601,16 @@ class DeskFlowBot(discord.Client):
                 await interaction.response.send_message(f"❌ Có lỗi: `{error}`", ephemeral=True)
 
         try:
-            focus_svc = await focus_mode.init_focus_mode(
-                bot=self,
-                groq_client=groq_client,
-                logger=logger,
-                owner_user_id=config.OWNER_USER_ID
-            )
+            # The REST API is normally initialized before Discord login below.
+            # Retain this fallback for alternate launchers and tests.
+            focus_svc = focus_mode.get_service()
+            if focus_svc is None:
+                focus_svc = await focus_mode.init_focus_mode(
+                    bot=self,
+                    groq_client=groq_client,
+                    logger=logger,
+                    owner_user_id=config.OWNER_USER_ID
+                )
             if focus_svc:
                 def _mqtt_focus_publisher(topic: str, payload: Any, retain: bool = True, qos: int = 1):
                     msg = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else str(payload)
@@ -1427,8 +1431,30 @@ async def cmd_morning(interaction: discord.Interaction):
     except Exception as e:
         await interaction.followup.send(f"❌ Lỗi tạo bản tin sáng: {e}", ephemeral=True)
 
-if __name__ == "__main__":
-    spotify_service.init_spotify()
+async def run_deskflow_service() -> None:
+    """Start the REST API before Discord's network login.
+
+    The web and native clients must remain available when Discord is slow or
+    unavailable; Discord remains an optional command interface, not the API
+    process supervisor.
+    """
+    focus_svc = await focus_mode.init_focus_mode(
+        bot=bot,
+        groq_client=groq_client,
+        logger=logger,
+        owner_user_id=config.OWNER_USER_ID,
+    )
+    if focus_svc:
+        def _mqtt_focus_publisher(topic: str, payload: Any, retain: bool = True, qos: int = 1):
+            msg = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else str(payload)
+            mqtt_publish_logged(topic, msg, qos=qos, retain=retain)
+        focus_svc.set_mqtt_publisher(_mqtt_focus_publisher)
+
     token = getattr(config, "DISCORD_TOKEN", None) or getattr(config, "DISCORD_BOT_TOKEN", None)
     logger.info("[Discord] Đang kết nối Gateway...")
-    bot.run(token)
+    await bot.start(token)
+
+
+if __name__ == "__main__":
+    spotify_service.init_spotify()
+    asyncio.run(run_deskflow_service())
