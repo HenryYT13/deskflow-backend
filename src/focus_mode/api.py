@@ -589,11 +589,13 @@ class FocusApiHandler:
     async def handle_unpair(self, request: web.Request) -> web.Response:
         current_device = await self._authenticate(request)
         data = {}
-        if request.can_read_body:
-            try:
-                data = await self._parse_json(request)
-            except ValueError:
-                data = {}
+        # The request-size middleware may already have cached the raw body.
+        # `can_read_body` is then false even though `request.json()` can still
+        # parse the cached payload; always attempt the optional JSON body.
+        try:
+            data = await self._parse_json(request)
+        except ValueError:
+            data = {}
 
         current_device_id = current_device.get("device_id")
         requested_device_id = data.get("device_id")

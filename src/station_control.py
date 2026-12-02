@@ -1332,7 +1332,7 @@ class StationControlManager:
         payload = {
             "action": "exam_countdown",
             "id": countdown_id,
-            "name": target["title"],
+            "name": clean_ascii(target["title"]),
             "days_left": target["days_left"],
             "is_expired": target["is_expired"]
         }

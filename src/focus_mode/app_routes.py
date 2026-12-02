@@ -9,11 +9,14 @@ Strictly enforces server-side scopes ('control', 'spotify').
 
 import re
 import asyncio
+import json
 import logging
+import os
 from aiohttp import web
 from typing import Dict, Any, Optional
 
 import config
+from donations import DonationStore, fetch_vietqr_image, verify_sepay_signature
 import spotify_service
 import timetable
 from calendar_service import calendar_service, render_oauth_result_html
@@ -37,6 +40,7 @@ def require_scope(device: Dict[str, Any], required_scope: str) -> None:
 class AppApiHandler:
     def __init__(self, auth: FocusAuth):
         self.auth = auth
+        self.donations = DonationStore()
 
     async def _authenticate(self, request: web.Request, required_scope: Optional[str] = None) -> Dict[str, Any]:
         auth_header = request.headers.get("Authorization")
@@ -56,6 +60,12 @@ class AppApiHandler:
         except Exception:
             raise ValueError("Malformed or invalid JSON body.")
 
+    @staticmethod
+    def _request_base_url(request: web.Request) -> str:
+        scheme = request.headers.get("X-Forwarded-Proto") or request.scheme
+        host = request.headers.get("Host") or request.url.host
+        return f"{scheme}://{host}"
+
     # --- Health ---
     async def handle_health(self, request: web.Request) -> web.Response:
         return web.json_response({
@@ -63,6 +73,72 @@ class AppApiHandler:
             "service": "deskflow-unified-backend",
             "version": "2.4.1"
         })
+
+    # --- Donations ---
+    async def handle_donation_create(self, request: web.Request) -> web.Response:
+        data = await self._parse_json(request)
+        amount = data.get("amount_vnd")
+        if isinstance(amount, bool) or not isinstance(amount, int) or not 1_000 <= amount <= 100_000_000:
+            return error_response("invalid_donation_amount", status=400)
+        anonymous = bool(data.get("anonymous", False))
+        donor_name = str(data.get("donor_name") or "").strip() or None
+        message = str(data.get("message") or "").strip() or None
+        if donor_name and len(donor_name) > 100:
+            return error_response("donor_name_too_long", status=400)
+        if message and len(message) > 500:
+            return error_response("donation_message_too_long", status=400)
+        donation = await self.donations.create(amount, donor_name, message, anonymous)
+        return web.json_response({"success": True, "donation": donation.public(), "payment": donation.payment(self._request_base_url(request))}, status=201)
+
+    async def handle_donation_get(self, request: web.Request) -> web.Response:
+        donation = await self.donations.get(request.match_info.get("donation_id", ""))
+        if donation is None:
+            return error_response("donation_not_found", status=404)
+        return web.json_response({"success": True, "donation": donation.public(), "payment": donation.payment(self._request_base_url(request))})
+
+    async def handle_donation_qr(self, request: web.Request) -> web.Response:
+        donation = await self.donations.get(request.match_info.get("donation_id", ""))
+        if donation is None:
+            return error_response("donation_not_found", status=404)
+        provider_url = donation.vietqr_provider_url()
+        if provider_url is None:
+            return error_response("payment_instructions_unavailable", status=503)
+        try:
+            image, content_type = await asyncio.to_thread(fetch_vietqr_image, provider_url)
+        except Exception:
+            logger.warning("[Donation] Provider QR image unavailable for donation=%s", donation.id)
+            return error_response("payment_qr_unavailable", status=503)
+        return web.Response(body=image, content_type=content_type, headers={"Cache-Control": "private, max-age=60"})
+
+    async def handle_donation_history(self, request: web.Request) -> web.Response:
+        data = await self._parse_json(request)
+        donation_ids = data.get("donation_ids")
+        if not isinstance(donation_ids, list) or any(not isinstance(item, str) for item in donation_ids):
+            return error_response("invalid_donation_history_request", status=400)
+        donations = await self.donations.list_by_ids(donation_ids)
+        return web.json_response({"success": True, "donations": [donation.public() for donation in donations]})
+
+    async def handle_donation_statistics(self, request: web.Request) -> web.Response:
+        return web.json_response({"success": True, "statistics": await self.donations.statistics()})
+
+    async def handle_donation_sepay_webhook(self, request: web.Request) -> web.Response:
+        raw_body = await request.read()
+        secret = os.getenv("SEPAY_DONATION_WEBHOOK_SECRET")
+        if not verify_sepay_signature(
+            raw_body,
+            request.headers.get("X-SePay-Signature"),
+            request.headers.get("X-SePay-Timestamp"),
+            secret,
+        ):
+            return web.json_response({"success": False, "message": "Unauthorized"}, status=401)
+        try:
+            event = json.loads(raw_body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return web.json_response({"success": False, "message": "Invalid payload"}, status=400)
+        if not isinstance(event, dict):
+            return web.json_response({"success": False, "message": "Invalid payload"}, status=400)
+        success = await self.donations.process_sepay_event(event)
+        return web.json_response({"success": success})
 
     # --- Control / Alarm ---
     async def handle_alarm_active(self, request: web.Request) -> web.Response:
@@ -1955,6 +2031,15 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
 
     # Health
     app.router.add_get("/api/app/health", handler.handle_health)
+
+    # Donations are backend-authoritative. The webhook handler validates SePay's
+    # HMAC before parsing the body and never exposes a provider secret to clients.
+    app.router.add_post("/api/donations", handler.handle_donation_create)
+    app.router.add_get("/api/donations/statistics", handler.handle_donation_statistics)
+    app.router.add_post("/api/donations/history", handler.handle_donation_history)
+    app.router.add_get("/api/donations/{donation_id}/payment-qr", handler.handle_donation_qr)
+    app.router.add_get("/api/donations/{donation_id}", handler.handle_donation_get)
+    app.router.add_post("/api/webhooks/sepay/donations", handler.handle_donation_sepay_webhook)
 
     # Local Admin (Loopback only)
     app.router.add_post("/api/app/admin/pairing/generate", handler.handle_admin_generate_pairing_code)
