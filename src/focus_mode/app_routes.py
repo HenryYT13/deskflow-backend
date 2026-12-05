@@ -47,6 +47,7 @@ class AppApiHandler:
     def __init__(self, auth: FocusAuth):
         self.auth = auth
         self.donations = DonationStore()
+        self._donation_create_window = (0.0, 0)
 
     async def _authenticate(self, request: web.Request, required_scope: Optional[str] = None) -> Dict[str, Any]:
         auth_header = request.headers.get("Authorization")
@@ -91,7 +92,7 @@ class AppApiHandler:
     async def handle_donation_create(self, request: web.Request) -> web.Response:
         data = await self._parse_json(request)
         amount = data.get("amount_vnd")
-        if isinstance(amount, bool) or not isinstance(amount, int) or not 1_000 <= amount <= 100_000_000:
+        if amount is not None and (type(amount) is not int or not 1_000 <= amount <= 100_000_000):
             return error_response("invalid_donation_amount", status=400)
         anonymous = bool(data.get("anonymous", False))
         donor_name = str(data.get("donor_name") or "").strip() or None
@@ -100,6 +101,13 @@ class AppApiHandler:
             return error_response("donor_name_too_long", status=400)
         if message and len(message) > 500:
             return error_response("donation_message_too_long", status=400)
+        now = asyncio.get_running_loop().time()
+        start, count = self._donation_create_window
+        if now - start >= 60:
+            start, count = now, 0
+        if count >= 120:
+            return error_response("rate_limited", status=429)
+        self._donation_create_window = start, count + 1
         donation = await self.donations.create(amount, donor_name, message, anonymous)
         return web.json_response({"success": True, "donation": donation.public(), "payment": donation.payment(self._request_base_url(request))}, status=201)
 
@@ -107,7 +115,11 @@ class AppApiHandler:
         donation = await self.donations.get(request.match_info.get("donation_id", ""))
         if donation is None:
             return error_response("donation_not_found", status=404)
-        return web.json_response({"success": True, "donation": donation.public(), "payment": donation.payment(self._request_base_url(request))})
+        record = donation.public()
+        if donation.status == "completed":
+            record["provider_transaction_id"] = donation.provider_transaction_id
+        return web.json_response({"success": True, "donation": record, "payment": donation.payment(self._request_base_url(request))},
+                                 headers={"Cache-Control": "no-store"})
 
     async def handle_donation_qr(self, request: web.Request) -> web.Response:
         donation = await self.donations.get(request.match_info.get("donation_id", ""))
@@ -119,7 +131,7 @@ class AppApiHandler:
         try:
             image, content_type = await asyncio.to_thread(fetch_vietqr_image, provider_url)
         except Exception:
-            logger.warning("[Donation] Provider QR image unavailable for donation=%s", donation.id)
+            logger.warning("[Donation] Provider QR image unavailable")
             return error_response("payment_qr_unavailable", status=503)
         return web.Response(body=image, content_type=content_type, headers={"Cache-Control": "private, max-age=60"})
 
