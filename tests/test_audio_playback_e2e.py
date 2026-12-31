@@ -172,9 +172,9 @@ class AudioRoutesEndToEndTest(AioHTTPTestCase):
         self.storage = FocusStorage(data_dir=self._tmp.name)
         self.storage.initialize()
         self.auth = FocusAuth(storage=self.storage)
-        code_info = self.auth.generate_pairing_code(scopes=["control", "focus", "read"])
-        pair_info = self.auth.exchange_pairing_code(
-            code=code_info["pairing_code"],
+        code, _ = await self.auth.generate_pairing_code()
+        pair_info = await self.auth.pair_device(
+            code=code,
             device_name="AudioTestClient",
             platform="test",
             ip="127.0.0.1",
@@ -193,6 +193,7 @@ class AudioRoutesEndToEndTest(AioHTTPTestCase):
         station_control._melody_library = self._orig_lib
         station_control.device_status.clear()
         station_control.device_status.update(self._orig_dev_status)
+        self.storage.release_process_lock()
         self._tmp.cleanup()
         await super().tearDownAsync()
 
