@@ -257,6 +257,12 @@ class TestSpotifyServiceLogic(unittest.TestCase):
             actions = [json.loads(c.args[1]).get("action") for c in mock_mqtt.publish.call_args_list if c.args[0] == "deskflow/display"]
             self.assertIn("switch_view", actions)
             self.assertIn("spotify_cover", actions)
+
+            # Verify StationControlManager exposes current_screen_mode (used by main.on_message)
+            station_control.sync_station_view("main")
+            self.assertEqual(station_control.current_screen_mode, "main")
+            station_control.sync_station_view("vinyl")
+            self.assertEqual(station_control.current_screen_mode, "vinyl")
         finally:
             station_control.set_mqtt_client(orig_mqtt)
             station_control._last_spotify_cover = orig_cover

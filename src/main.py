@@ -544,6 +544,13 @@ def on_disconnect(client, userdata, disconnect_flags, rc, properties=None):
         logger.info("[MQTT] Đã ngắt kết nối Broker.")
 
 def on_message(client, userdata, msg):
+    try:
+        _handle_mqtt_message(client, userdata, msg)
+    except Exception as exc:
+        logger.error(f"[MQTT on_message Error] topic={getattr(msg, 'topic', '?')}: {exc}", exc_info=True)
+
+
+def _handle_mqtt_message(client, userdata, msg):
     payload_str = msg.payload.decode("utf-8")
     topic = msg.topic
     station_control.record_mqtt_rx(topic)
@@ -559,12 +566,12 @@ def on_message(client, userdata, msg):
         prev_seen = float(device_status.get("last_seen") or 0.0)
         now_ts = time.time()
         was_offline = (now_ts - prev_seen) > 15.0
-        prev_view = station_control.active_view
+        prev_view = station_control.current_screen_mode
         device_status.update(data)
         device_status["last_seen"] = now_ts
         reported_view = data.get("active_view")
         if isinstance(reported_view, str) and reported_view.strip():
-            norm_view = reported_view.strip()
+            norm_view = reported_view.strip().lower()
             station_control.sync_station_view(norm_view)
             if norm_view == "vinyl" and (prev_view != "vinyl" or was_offline):
                 station_control.republish_cached_spotify_cover(force=True)
@@ -579,6 +586,9 @@ def on_message(client, userdata, msg):
             station_control.on_hardware_settings_ack(data)
         elif action == "hardware_settings_request":
             station_control.on_hardware_settings_request(data)
+            station_control.republish_cached_spotify_cover(force=True)
+        elif action == "spotify_cover_request":
+            station_control.republish_cached_spotify_cover(force=True)
         elif action == "station_language_update":
             station_control.on_station_language_update(data)
         elif action == "confirm_awake":
