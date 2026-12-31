@@ -700,28 +700,19 @@ def start_playback(device_id: Optional[str] = None) -> dict[str, Any]:
 
 
 def pause_playback(device_id: Optional[str] = None) -> dict[str, Any]:
-    """Explicitly pauses Spotify playback."""
+    """Explicitly pauses Spotify playback.
+
+    Always issues PUT /me/player/pause rather than trusting a potentially stale
+    GET /me/player snapshot (Spotify Connect state is eventually consistent for
+    ~300-500ms after a play command). Already-paused 403 responses are treated
+    as idempotent success inside _execute_device_command.
+    """
     global _last_api_fetch_time
     with _api_lock:
-        client = _require_client()
-        playback = None
-        try:
-            playback = client.current_playback()
-        except Exception:
-            playback = None
-        if isinstance(playback, dict) and playback.get("is_playing") is False:
-            dev = _format_device(playback.get("device")) or _resolve_target_device(preferred_device_id=device_id)
-            _last_api_fetch_time = 0.0
-            if _last_playback_data is not None:
-                _last_playback_data["is_playing"] = False
-            logger.info("[Spotify Control] -> PAUSE (already paused)")
-            return {"success": True, "command": "pause", "is_playing": False, "device": dev}
-
         target = _execute_device_command(
             action="pause",
             invoke_fn=lambda c, did: c.pause_playback(device_id=did),
             device_id=device_id,
-            playback=playback,
             force_play_on_transfer=False,
         )
         _last_api_fetch_time = 0.0

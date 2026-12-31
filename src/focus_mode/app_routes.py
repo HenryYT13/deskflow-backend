@@ -1192,9 +1192,17 @@ class AppApiHandler:
             else:
                 return error_response("unsupported_playback_command", status=400)
 
-            # Spotify playback state can take ~200ms to reflect mutations
-            await asyncio.sleep(0.2)
+            # Spotify playback state can take ~300-600ms to reflect mutations
+            expected_playing = cmd_res.get("is_playing") if isinstance(cmd_res, dict) else None
+            await asyncio.sleep(0.25)
             updated_status = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if (
+                expected_playing is not None
+                and isinstance(updated_status, dict)
+                and updated_status.get("is_playing") != expected_playing
+            ):
+                await asyncio.sleep(0.35)
+                updated_status = await asyncio.to_thread(spotify_service.get_current_playing, True)
             if isinstance(updated_status, dict):
                 station_control.publish_spotify_update(updated_status, qos=0)
             station_control.publish_spotify_ack({

@@ -71,6 +71,14 @@ class TestSpotifyServiceLogic(unittest.TestCase):
         spotify_service._history_file = self._orig_history_file
 
     def test_explicit_pause_does_not_resume_when_already_paused(self):
+        self.mock_sp.devices.return_value = {
+            "devices": [
+                {"id": "dev-1", "name": "MacBook", "type": "Computer", "is_active": True, "is_restricted": False, "supports_volume": True, "volume_percent": 70}
+            ]
+        }
+        self.mock_sp.pause_playback.side_effect = FakeSpotifyException(
+            403, "Player command failed: Restriction violated", reason="UNKNOWN"
+        )
         self.mock_sp.current_playback.return_value = {
             "is_playing": False,
             "device": {"id": "dev-1", "name": "MacBook", "type": "Computer", "is_active": True, "supports_volume": True, "volume_percent": 70},
@@ -79,7 +87,7 @@ class TestSpotifyServiceLogic(unittest.TestCase):
         self.assertTrue(res["success"])
         self.assertFalse(res["is_playing"])
         self.mock_sp.start_playback.assert_not_called()
-        self.mock_sp.pause_playback.assert_not_called()
+        self.mock_sp.pause_playback.assert_called_once_with(device_id="dev-1")
 
     def test_explicit_play_recovers_from_404_via_transfer_playback(self):
         self.mock_sp.devices.return_value = {
