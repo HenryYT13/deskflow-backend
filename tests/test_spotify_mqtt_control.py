@@ -207,6 +207,60 @@ class TestSpotifyServiceLogic(unittest.TestCase):
         self.assertTrue(is_allowed_host("df.api.thetechdude.io.vn"))
         self.assertTrue(is_allowed_host("df.api.thetechdude.io.vn:443"))
 
+    def test_encode_image_bytes_to_rgb565_b64_packs_48x48_little_endian(self):
+        import base64
+        import io
+        import struct
+        from PIL import Image
+
+        # Create a 96x64 image: left/right cropped to 64x64 center, solid pure red (255, 0, 0)
+        img = Image.new("RGB", (96, 64), (255, 0, 0))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = spotify_service.encode_image_bytes_to_rgb565_b64(buf.getvalue(), size=48)
+        self.assertIsNotNone(b64)
+        raw = base64.b64decode(b64)
+        self.assertEqual(len(raw), 48 * 48 * 2)
+        first_px, = struct.unpack("<H", raw[:2])
+        self.assertEqual(first_px, 0xF800)
+
+        # Pure green -> 0x07E0, pure blue -> 0x001F
+        img_g = Image.new("RGB", (48, 48), (0, 255, 0))
+        buf_g = io.BytesIO()
+        img_g.save(buf_g, format="PNG")
+        raw_g = base64.b64decode(spotify_service.encode_image_bytes_to_rgb565_b64(buf_g.getvalue(), size=48))
+        self.assertEqual(struct.unpack("<H", raw_g[:2])[0], 0x07E0)
+
+    def test_publish_spotify_cover_and_vinyl_view_republish(self):
+        orig_mqtt = station_control._mqtt_client
+        orig_cover = station_control._last_spotify_cover
+        try:
+            mock_mqtt = MagicMock()
+            msg_info = MagicMock()
+            msg_info.rc = 0
+            mock_mqtt.publish.return_value = msg_info
+            station_control.set_mqtt_client(mock_mqtt)
+
+            ok = station_control.publish_spotify_cover("Mấy Khi", "AAAA", size=48, cover_url="https://i.scdn.co/test")
+            self.assertTrue(ok)
+            topic, raw_payload = mock_mqtt.publish.call_args.args[:2]
+            self.assertEqual(topic, "deskflow/display")
+            parsed = json.loads(raw_payload)
+            self.assertEqual(parsed["action"], "spotify_cover")
+            self.assertEqual(parsed["w"], 48)
+            self.assertEqual(parsed["h"], 48)
+            self.assertEqual(parsed["track"], "Mấy Khi")
+            self.assertEqual(parsed["rgb565_b64"], "AAAA")
+
+            mock_mqtt.publish.reset_mock()
+            station_control.switch_view("vinyl")
+            actions = [json.loads(c.args[1]).get("action") for c in mock_mqtt.publish.call_args_list if c.args[0] == "deskflow/display"]
+            self.assertIn("switch_view", actions)
+            self.assertIn("spotify_cover", actions)
+        finally:
+            station_control.set_mqtt_client(orig_mqtt)
+            station_control._last_spotify_cover = orig_cover
+
 
 class TestSpotifyAndMqttHttpRoutes(AioHTTPTestCase):
     async def get_application(self):

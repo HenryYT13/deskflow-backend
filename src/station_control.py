@@ -323,6 +323,8 @@ class StationControlManager:
             "last_seen": 0
         }
         self.current_screen_mode: str = "main"
+        self._last_spotify_cover: Optional[Dict[str, Any]] = None
+        self._last_cover_push_ts: float = 0.0
 
     def _load_settings(self) -> None:
         try:
@@ -807,6 +809,8 @@ class StationControlManager:
             self.mqtt_publish("deskflow/display", json.dumps({"action": "switch_view", "view": "calendar"}))
         elif view_clean in ("game", "matrix", "vinyl", "github", "formulas"):
             self.mqtt_publish("deskflow/display", json.dumps({"action": "switch_view", "view": view_clean}))
+            if view_clean == "vinyl":
+                self.republish_cached_spotify_cover(force=True)
 
         return {"success": True, "view": self.current_screen_mode}
 
@@ -969,6 +973,71 @@ class StationControlManager:
             **ack,
         }
         return self.mqtt_publish(topic, json.dumps(payload, ensure_ascii=False), qos=qos)
+
+    def publish_spotify_cover(
+        self,
+        track: str,
+        rgb565_b64: str,
+        size: int = 48,
+        cover_url: Optional[str] = None,
+        qos: int = 0,
+    ) -> bool:
+        """Publishes 48x48 little-endian RGB565 album art to ESP32 vinyl view over deskflow/display."""
+        if not rgb565_b64:
+            return False
+        payload = {
+            "action": "spotify_cover",
+            "w": int(size),
+            "h": int(size),
+            "track": str(track or ""),
+            "rgb565_b64": rgb565_b64,
+        }
+        self._last_spotify_cover = {
+            "payload": payload,
+            "cover_url": cover_url,
+            "track": str(track or ""),
+        }
+        self._last_cover_push_ts = time.time()
+        if not self._mqtt_client:
+            return False
+        try:
+            raw = json.dumps(payload, ensure_ascii=False)
+            res = self._mqtt_client.publish("deskflow/display", raw, qos=qos)
+            ok = getattr(res, "rc", 0) == 0
+            if ok:
+                self.record_mqtt_tx("deskflow/display")
+                logger.info(
+                    "[StationControl MQTT OUT] Topic: deskflow/display | action=spotify_cover track=%s size=%dx%d bytes=%d",
+                    payload["track"], payload["w"], payload["h"], len(raw),
+                )
+            return ok
+        except Exception as e:
+            logger.error(f"[StationControl] MQTT cover publish error: {e}")
+            return False
+
+    def republish_cached_spotify_cover(self, force: bool = False) -> bool:
+        """Re-sends the last album cover to a newly connected/switched ESP32 station."""
+        cached = self._last_spotify_cover
+        if not cached or not self._mqtt_client:
+            return False
+        now = time.time()
+        if not force and (now - self._last_cover_push_ts) < 25.0:
+            return False
+        self._last_cover_push_ts = now
+        try:
+            raw = json.dumps(cached["payload"], ensure_ascii=False)
+            res = self._mqtt_client.publish("deskflow/display", raw, qos=0)
+            ok = getattr(res, "rc", 0) == 0
+            if ok:
+                self.record_mqtt_tx("deskflow/display")
+                logger.info(
+                    "[StationControl MQTT OUT] Topic: deskflow/display | action=spotify_cover (republish) track=%s",
+                    cached["track"],
+                )
+            return ok
+        except Exception as e:
+            logger.error(f"[StationControl] MQTT cover republish error: {e}")
+            return False
 
     def set_led(self, action: str) -> Dict[str, Any]:
         """Explicit on/off (plus legacy toggle/blink) for the WS2812B ring."""

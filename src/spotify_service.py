@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import colorsys
 import io
 import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
 from typing import Any, Optional
@@ -29,6 +31,7 @@ DEFAULT_SPOTIFY_SCOPES = (
 cached_track_name = ""
 cached_lyrics_timeline: list[tuple[int, str]] = []
 _cover_color_cache: dict[str, str] = {}
+_cover_rgb565_cache: dict[tuple[str, int], str] = {}
 _bpm_cache: dict[str, Optional[float]] = {}
 _history_file = os.path.join(os.path.dirname(__file__), "data", "spotify_history.json")
 _history_lock = threading.Lock()
@@ -502,6 +505,54 @@ def extract_dominant_hex(cover_url: Optional[str]) -> Optional[str]:
         return hex_col
     except Exception as e:
         logger.debug(f"[Spotify Ambient] Color extract skip: {e}")
+        return None
+
+
+def encode_image_bytes_to_rgb565_b64(raw_bytes: bytes, size: int = 48) -> Optional[str]:
+    """Center-crops raw image bytes to a square, resizes to size x size, and packs little-endian RGB565 base64."""
+    if not raw_bytes or size < 16 or size > 96:
+        return None
+    from PIL import Image
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    w, h = img.size
+    if w != h:
+        side = min(w, h)
+        left = (w - side) // 2
+        top = (h - side) // 2
+        img = img.crop((left, top, left + side, top + side))
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    img = img.resize((size, size), resample)
+    buf = bytearray(size * size * 2)
+    idx = 0
+    for r, g, b in img.getdata():
+        rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+        struct.pack_into("<H", buf, idx, rgb565)
+        idx += 2
+    return base64.b64encode(bytes(buf)).decode("ascii")
+
+
+def get_cover_rgb565_b64(cover_url: Optional[str], size: int = 48) -> Optional[str]:
+    """Downloads album art thumbnail and returns cached little-endian RGB565 base64 for ESP32 vinyl view."""
+    if not cover_url or not isinstance(cover_url, str):
+        return None
+    cache_key = (cover_url, int(size))
+    cached = _cover_rgb565_cache.get(cache_key)
+    if cached:
+        return cached
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(cover_url)
+            if resp.status_code != 200 or not resp.content:
+                return None
+        b64 = encode_image_bytes_to_rgb565_b64(resp.content, size=int(size))
+        if not b64:
+            return None
+        if len(_cover_rgb565_cache) > 32:
+            _cover_rgb565_cache.clear()
+        _cover_rgb565_cache[cache_key] = b64
+        return b64
+    except Exception as e:
+        logger.debug(f"[Spotify Cover] RGB565 encode skip: {e}")
         return None
 
 

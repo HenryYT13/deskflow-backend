@@ -556,11 +556,22 @@ def on_message(client, userdata, msg):
         return
 
     if topic == config.TOPIC_STATUS_UPDATE:
+        prev_seen = float(device_status.get("last_seen") or 0.0)
+        now_ts = time.time()
+        was_offline = (now_ts - prev_seen) > 15.0
+        prev_view = station_control.active_view
         device_status.update(data)
-        device_status["last_seen"] = time.time()
+        device_status["last_seen"] = now_ts
         reported_view = data.get("active_view")
         if isinstance(reported_view, str) and reported_view.strip():
-            station_control.sync_station_view(reported_view)
+            norm_view = reported_view.strip()
+            station_control.sync_station_view(norm_view)
+            if norm_view == "vinyl" and (prev_view != "vinyl" or was_offline):
+                station_control.republish_cached_spotify_cover(force=True)
+            elif was_offline:
+                station_control.republish_cached_spotify_cover(force=False)
+        elif was_offline:
+            station_control.republish_cached_spotify_cover(force=False)
         action = data.get("action")
         if action == "hardware_settings_update":
             station_control.on_hardware_settings_update(data)
@@ -770,6 +781,7 @@ class DeskFlowBot(discord.Client):
 
     async def spotify_sync_task(self):
         last_sent_sig = None
+        last_sent_cover_url = None
         while True:
             try:
                 sp_data = await asyncio.to_thread(spotify_service.get_current_playing)
@@ -779,6 +791,7 @@ class DeskFlowBot(discord.Client):
                     is_playing = bool(sp_data.get("is_playing", False))
                     curr_lyric = sp_data.get("lyric_curr", "") or ""
                     volume = sp_data.get("volume")
+                    cover_url = sp_data.get("cover_url") or ""
                     device_status["spotify_track"] = track
                     device_status["spotify_artist"] = artist
                     sig = (track, artist, is_playing, curr_lyric, volume)
@@ -787,6 +800,12 @@ class DeskFlowBot(discord.Client):
                         last_sent_sig = sig
                         if mqtt_client and mqtt_client.is_connected():
                             station_control.publish_spotify_update(sp_data, qos=0)
+                    if cover_url and cover_url != last_sent_cover_url and mqtt_client and mqtt_client.is_connected():
+                        cover_b64 = await asyncio.to_thread(spotify_service.get_cover_rgb565_b64, cover_url, 48)
+                        if cover_b64 and station_control.publish_spotify_cover(
+                            track, cover_b64, size=48, cover_url=cover_url, qos=0
+                        ):
+                            last_sent_cover_url = cover_url
             except Exception as e:
                 logger.debug(f"[Spotify Sync Guard] {e}")
             await asyncio.sleep(1.0)
