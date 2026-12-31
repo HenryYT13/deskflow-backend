@@ -19,6 +19,7 @@ from alarm_engine import AlarmEngine, alarm_engine
 from midi_parser import get_preset, get_preset_list, inspect_midi_tracks, parse_midi_bytes
 from station_control import StationControlManager, station_control
 from focus_mode.auth import FocusAuth
+from focus_mode.storage import FocusStorage
 from focus_mode.app_routes import register_app_routes
 
 
@@ -168,12 +169,15 @@ class AudioRoutesEndToEndTest(AioHTTPTestCase):
             "audio_muted": False,
         })
 
-        self.auth = FocusAuth(secret_key="test-audio-e2e-secret", data_dir=self._tmp.name)
+        self.storage = FocusStorage(data_dir=self._tmp.name)
+        self.storage.initialize()
+        self.auth = FocusAuth(storage=self.storage)
         code_info = self.auth.generate_pairing_code(scopes=["control", "focus", "read"])
         pair_info = self.auth.exchange_pairing_code(
             code=code_info["pairing_code"],
             device_name="AudioTestClient",
             platform="test",
+            ip="127.0.0.1",
         )
         self.token = pair_info["device_token"]
         self.headers = {"Authorization": f"Bearer {self.token}"}
