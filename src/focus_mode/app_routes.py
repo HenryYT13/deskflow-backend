@@ -22,6 +22,7 @@ import timetable
 from calendar_service import calendar_service, render_oauth_result_html
 from alarm_engine import alarm_engine, AlarmPublishError
 from station_control import station_control
+from ota_variants import OtaCompatibilityError
 from .auth import FocusAuth, AuthError
 from .api import error_response
 
@@ -511,6 +512,8 @@ class AppApiHandler:
         await self._authenticate(request, required_scope="control")
         version = request.query.get("version") or "2.1.0"
         auto_flash = request.query.get("flash", "false").lower() in ("1", "true", "yes")
+        variant = request.query.get("variant")
+        expected_sha256 = request.query.get("sha256")
         filename = "firmware.bin"
         if request.content_type.startswith("multipart/"):
             reader = await request.multipart()
@@ -523,15 +526,27 @@ class AppApiHandler:
                     version = (await field.text()).strip() or version
                 elif field.name == "flash":
                     auto_flash = (await field.text()).strip().lower() in ("1", "true", "yes")
+                elif field.name == "variant":
+                    variant = (await field.text()).strip() or variant
+                elif field.name == "sha256":
+                    expected_sha256 = (await field.text()).strip() or expected_sha256
         else:
             content = await request.read()
             filename = request.headers.get("X-Filename", filename)
         try:
-            meta = station_control.save_ota_firmware(content, version=version, filename=filename)
+            meta = station_control.save_ota_firmware(
+                content,
+                version=version,
+                filename=filename,
+                variant=variant,
+                expected_sha256=expected_sha256,
+            )
             flash_res = None
             if auto_flash:
-                flash_res = station_control.trigger_ota_flash()
+                flash_res = station_control.trigger_ota_flash(variant=variant)
             return web.json_response({"success": True, "ota": meta, "flash": flash_res})
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=400, details={"message": ce.message, **ce.details})
         except ValueError as ve:
             return error_response(str(ve), status=400)
 
@@ -539,26 +554,52 @@ class AppApiHandler:
         bin_path = station_control.get_ota_firmware_path()
         if not bin_path:
             return web.Response(status=404, text="No OTA firmware uploaded")
-        return web.FileResponse(bin_path, headers={"Content-Disposition": "attachment; filename=deskflow-esp32.bin"})
+        fname = str(station_control.get_ota_status().get("filename") or "deskflow-esp32.bin")
+        return web.FileResponse(bin_path, headers={"Content-Disposition": f"attachment; filename={fname}"})
 
     async def handle_ota_flash(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
+        variant = request.query.get("variant")
         try:
-            res = station_control.trigger_ota_flash()
+            body = await self._parse_json(request)
+            if isinstance(body, dict) and body.get("variant"):
+                variant = str(body.get("variant"))
+        except Exception:
+            pass
+        try:
+            res = station_control.trigger_ota_flash(variant=variant)
             return web.json_response(res)
         except FileNotFoundError as fnf:
             return error_response(str(fnf), status=404)
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=409, details={"message": ce.message, **ce.details})
+
+    async def handle_ota_target_set(self, request: web.Request) -> web.Response:
+        await self._authenticate(request, required_scope="control")
+        data = await self._parse_json(request)
+        variant = str(data.get("variant") or data.get("firmware_variant") or "").strip()
+        try:
+            profile = station_control.set_station_ota_target(variant)
+            return web.json_response({"success": True, "target": profile})
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=400, details={"message": ce.message, **ce.details})
 
     async def handle_station_ota_trigger(self, request: web.Request) -> web.Response:
         """Allows ESP32 hardware Settings menu to pull latest GitHub Release .bin and get its URL."""
+        variant = request.query.get("variant")
         try:
-            res = await station_control.check_and_pull_latest_ota(auto_flash=False)
+            res = await station_control.check_and_pull_latest_ota(auto_flash=False, variant=variant)
             ver = str(res.get("latest_version") or res.get("version") or "2.4.1").lstrip("v")
             return web.json_response({
                 "success": True,
                 "version": ver,
+                "firmware_variant": res.get("firmware_variant"),
+                "target_mcu": res.get("target_mcu"),
+                "sha256": res.get("sha256"),
                 "bin_url": "https://df.api.thetechdude.io.vn/api/app/control/ota/firmware.bin",
             })
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=400, details={"message": ce.message, **ce.details})
         except Exception as e:
             return error_response(f"ota_trigger_failed: {e}", status=502)
 
@@ -1790,6 +1831,7 @@ class AppApiHandler:
         auto_pull = bool(data.get("auto_pull", True))
         auto_flash = bool(data.get("auto_flash", True))
         force = bool(data.get("force", False))
+        variant = data.get("variant") or data.get("firmware_variant") or request.query.get("variant")
         scheme = "https" if request.headers.get("X-Forwarded-Proto", "") == "https" or "thetechdude.io.vn" in request.host else request.scheme
         base_url = f"{scheme}://{request.host}" if request.host else "https://df.api.thetechdude.io.vn"
         try:
@@ -1798,8 +1840,11 @@ class AppApiHandler:
                 auto_flash=auto_flash,
                 force=force,
                 public_base_url=base_url,
+                variant=variant,
             )
             return web.json_response({"success": True, "data": res, **res})
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=400, details={"message": ce.message, **ce.details})
         except FileNotFoundError as fe:
             return error_response(str(fe), status=404)
         except Exception as e:
@@ -2249,6 +2294,7 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     app.router.add_get("/api/app/control/notifications", handler.handle_notifications_get)
     app.router.add_post("/api/app/control/notify/test", handler.handle_notify_test)
     app.router.add_get("/api/app/control/ota/status", handler.handle_ota_status)
+    app.router.add_post("/api/app/control/ota/target", handler.handle_ota_target_set)
     app.router.add_post("/api/app/control/ota/check-update", handler.handle_ota_check_update)
     app.router.add_post("/api/app/control/ota/upload", handler.handle_ota_upload)
     app.router.add_get("/api/app/control/ota/firmware.bin", handler.handle_ota_firmware_download)

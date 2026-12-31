@@ -24,10 +24,12 @@ import threading
 import unicodedata
 import httpx
 from datetime import datetime, date, timedelta, timezone
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 import config
 from alarm_engine import alarm_engine
+import ota_variants
+from ota_variants import FIRMWARE_VARIANTS, OtaCompatibilityError
 
 logger = logging.getLogger("DeskFlow.StationControl")
 
@@ -724,13 +726,27 @@ class StationControlManager:
     def get_station_snapshot(self) -> Dict[str, Any]:
         """Station hardware values reported by the ESP32 over MQTT."""
         with self._config_lock:
-            return {
+            snap: Dict[str, Any] = {
                 "battery_pct": int(self.device_status.get("battery_pct", 0) or 0),
                 "voltage": float(self.device_status.get("voltage", 0.0) or 0.0),
                 "wifi_rssi": int(self.device_status.get("wifi_rssi", 0) or 0),
                 "fw_version": self.device_status.get("fw_version") or "2.0.3",
                 "current_view": self.device_status.get("active_view") or self.current_screen_mode,
             }
+            for hw_key in (
+                "mcu",
+                "chip_id",
+                "fw_variant",
+                "external_speaker",
+                "airplay",
+                "sd_card",
+                "flash_mb",
+                "psram_mb",
+                "ota_slot_bytes",
+            ):
+                if hw_key in self.device_status and self.device_status[hw_key] is not None:
+                    snap[hw_key] = self.device_status[hw_key]
+            return snap
 
     def sync_station_view(self, view: str) -> None:
         """Called when the ESP32 reports the screen it is actually showing."""
@@ -1869,21 +1885,86 @@ class StationControlManager:
         bin_path = os.path.join(self._ota_dir, "firmware_latest.bin")
         return bin_path if os.path.exists(bin_path) else None
 
-    def save_ota_firmware(self, binary_data: bytes, version: str = "2.1.0", filename: str = "firmware.bin") -> Dict[str, Any]:
-        if not binary_data or len(binary_data) < 1024:
-            raise ValueError("invalid_firmware_binary")
+    def set_station_ota_target(self, variant: str) -> Dict[str, Any]:
+        """Persists the intended hardware firmware variant in station_settings.json."""
+        spec, _ = ota_variants.detect_station_variant(requested_variant=variant)
+        with self._config_lock:
+            self.device_settings["ota_firmware_variant"] = spec.variant
+            self.device_settings["ota_target_mcu"] = spec.target_mcu
+            self.device_settings["ota_external_speaker"] = spec.requires_external_speaker
+            self.device_settings["ota_airplay"] = spec.requires_airplay
+            self._save_settings()
+        return {
+            "firmware_variant": spec.variant,
+            "target_mcu": spec.target_mcu,
+            "chip_id": spec.chip_id,
+            "partition_layout": spec.partition_layout,
+            "max_slot_bytes": spec.max_slot_bytes,
+            "description": spec.description,
+        }
+
+    def get_station_ota_target(self, requested_variant: Optional[str] = None) -> Tuple[ota_variants.FirmwareVariantSpec, str]:
+        return ota_variants.detect_station_variant(
+            device_status=self.device_status,
+            device_settings=self.device_settings,
+            requested_variant=requested_variant,
+        )
+
+    def validate_cached_ota_firmware(self, requested_variant: Optional[str] = None) -> Dict[str, Any]:
+        """Re-verifies the cached firmware_latest.bin on disk against the target station hardware."""
+        bin_path = self.get_ota_firmware_path()
+        if not bin_path:
+            raise FileNotFoundError("no_firmware_uploaded")
+        spec, source = self.get_station_ota_target(requested_variant=requested_variant)
+        with open(bin_path, "rb") as f:
+            binary_data = f.read()
+        expected_sha = self._ota_status.get("sha256")
+        verified = ota_variants.validate_firmware_for_variant(
+            binary_data=binary_data,
+            spec=spec,
+            filename=str(self._ota_status.get("filename") or ""),
+            expected_sha256=expected_sha if isinstance(expected_sha, str) and len(expected_sha) == 64 else None,
+            station_ota_slot_bytes=self.device_status.get("ota_slot_bytes"),
+        )
+        return {"spec": spec, "detection_source": source, "verified": verified}
+
+    def save_ota_firmware(
+        self,
+        binary_data: bytes,
+        version: str = "2.1.0",
+        filename: str = "firmware.bin",
+        variant: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
+        sha256_source: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        spec, detection_source = self.get_station_ota_target(requested_variant=variant)
+        verified = ota_variants.validate_firmware_for_variant(
+            binary_data=binary_data,
+            spec=spec,
+            filename=filename,
+            expected_sha256=expected_sha256,
+            station_ota_slot_bytes=self.device_status.get("ota_slot_bytes"),
+        )
         os.makedirs(self._ota_dir, exist_ok=True)
         bin_path = os.path.join(self._ota_dir, "firmware_latest.bin")
         meta_path = os.path.join(self._ota_dir, "ota_meta.json")
-        sha256_hex = hashlib.sha256(binary_data).hexdigest()
         with open(bin_path, "wb") as f:
             f.write(binary_data)
         meta = {
             "has_firmware": True,
             "version": (version or "2.1.0").strip(),
             "filename": filename,
-            "sha256": sha256_hex,
-            "size_bytes": len(binary_data),
+            "sha256": verified["sha256"],
+            "sha256_verified": bool(verified["sha256_verified"]),
+            "sha256_source": sha256_source or ("caller" if expected_sha256 else "computed_on_upload"),
+            "size_bytes": verified["size_bytes"],
+            "target_mcu": verified["target_mcu"],
+            "chip_id": verified["chip_id"],
+            "firmware_variant": verified["firmware_variant"],
+            "partition_layout": verified["partition_layout"],
+            "max_slot_bytes": verified["max_slot_bytes"],
+            "idf_ver": verified["idf_ver"],
+            "detection_source": detection_source,
             "uploaded_at": int(time.time()),
         }
         with open(meta_path, "w", encoding="utf-8") as f:
@@ -1893,22 +1974,86 @@ class StationControlManager:
 
     def get_ota_status(self) -> Dict[str, Any]:
         snap = self.get_station_snapshot()
+        detected_hw: Optional[Dict[str, Any]] = None
+        cached_compatible = False
+        compatibility_error: Optional[str] = None
+        try:
+            spec, source = self.get_station_ota_target()
+            detected_hw = {
+                "firmware_variant": spec.variant,
+                "target_mcu": spec.target_mcu,
+                "chip_id": spec.chip_id,
+                "partition_layout": spec.partition_layout,
+                "max_slot_bytes": spec.max_slot_bytes,
+                "requires_external_speaker": spec.requires_external_speaker,
+                "requires_airplay": spec.requires_airplay,
+                "detection_source": source,
+            }
+            if self.get_ota_firmware_path():
+                try:
+                    self.validate_cached_ota_firmware(requested_variant=spec.variant)
+                    cached_compatible = True
+                except OtaCompatibilityError as ce:
+                    cached_compatible = False
+                    compatibility_error = f"{ce.code}: {ce.message}"
+        except OtaCompatibilityError as ce:
+            compatibility_error = f"{ce.code}: {ce.message}"
+
+        progress = self._ota_status.get("station_progress")
+        verification_note: Optional[str] = None
+        if progress == "failed:verification_unavailable":
+            verification_note = (
+                "Station firmware intentionally blocks unsigned legacy MQTT OTA "
+                "(failed:verification_unavailable) until signed ECDSA P-256 manifest provisioning "
+                "is configured; use verified USB/esptool app-only flashing with the matched binary."
+            )
+
         return {
             **self._ota_status,
             "station_fw_version": snap.get("fw_version", "2.0.3"),
             "station_online": bool(snap.get("wifi_rssi")),
+            "detected_hardware": detected_hw,
+            "cached_binary_compatible": cached_compatible,
+            "compatibility_error": compatibility_error,
+            "available_variants": list(FIRMWARE_VARIANTS.keys()),
+            "ota_verification_mode": "signed_manifest_required",
+            "ota_verification_note": verification_note,
         }
 
-    def trigger_ota_flash(self, public_base_url: str = "https://df.api.thetechdude.io.vn") -> Dict[str, Any]:
-        if not self.get_ota_firmware_path():
-            raise FileNotFoundError("no_firmware_uploaded")
+    def trigger_ota_flash(
+        self,
+        public_base_url: str = "https://df.api.thetechdude.io.vn",
+        variant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        validation = self.validate_cached_ota_firmware(requested_variant=variant)
+        verified = validation["verified"]
         ver = self._ota_status.get("version") or "2.1.0"
         url = f"{public_base_url.rstrip('/')}/api/app/control/ota/firmware.bin?v={ver}&t={int(time.time())}"
-        payload = {"action": "ota_update", "url": url, "version": ver}
+        payload = {
+            "action": "ota_update",
+            "url": url,
+            "version": ver,
+            "target_mcu": verified["target_mcu"],
+            "chip_id": verified["chip_id"],
+            "firmware_variant": verified["firmware_variant"],
+            "sha256": verified["sha256"],
+            "size_bytes": verified["size_bytes"],
+        }
         ok = self.mqtt_publish("deskflow/display", json.dumps(payload))
         self._ota_status["last_flash_at"] = int(time.time())
         self._ota_status["station_progress"] = "dispatched"
-        return {"success": ok, "url": url, "version": ver}
+        return {
+            "success": ok,
+            "url": url,
+            "version": ver,
+            "filename": self._ota_status.get("filename"),
+            "target_mcu": verified["target_mcu"],
+            "chip_id": verified["chip_id"],
+            "firmware_variant": verified["firmware_variant"],
+            "sha256": verified["sha256"],
+            "size_bytes": verified["size_bytes"],
+            "ota_verification_mode": "signed_manifest_required",
+        }
 
     def record_ota_progress(self, status: str) -> None:
         self._ota_status["station_progress"] = status
@@ -1948,18 +2093,40 @@ class StationControlManager:
         except Exception:
             return ""
 
+    async def _download_github_asset(self, client: httpx.AsyncClient, asset: Dict[str, Any], gh_tok: str) -> bytes:
+        asset_api_url = str(asset.get("url") or asset.get("browser_download_url"))
+        dl_headers: Dict[str, str] = {
+            "Accept": "application/octet-stream",
+            "User-Agent": "DeskFlow-OTA-Updater/4.0",
+        }
+        if gh_tok:
+            dl_headers["Authorization"] = f"Bearer {gh_tok}"
+        dl_resp = await client.get(asset_api_url, headers=dl_headers)
+        if dl_resp.status_code in (301, 302, 303, 307, 308) and dl_resp.headers.get("location"):
+            dl_resp = await client.get(
+                dl_resp.headers["location"],
+                headers={"User-Agent": "DeskFlow-OTA-Updater/4.0"},
+                follow_redirects=True,
+            )
+        if dl_resp.status_code != 200:
+            raise RuntimeError(f"firmware_download_failed_http_{dl_resp.status_code}")
+        return dl_resp.content
+
     async def check_and_pull_latest_ota(
         self,
         auto_pull: bool = True,
         auto_flash: bool = True,
         force: bool = False,
         public_base_url: str = "https://df.api.thetechdude.io.vn",
+        variant: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Checks GitHub Releases (HenryYT13/deskflow-app), pulls latest khkt.ino.bin, and flashes ESP32."""
+        """Checks GitHub Releases (HenryYT13/deskflow-app), selects the hardware-matched .bin, verifies chip_id/partition/SHA-256."""
+        spec, detection_source = self.get_station_ota_target(requested_variant=variant)
+
         repo = "HenryYT13/deskflow-app"
         headers: Dict[str, str] = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "DeskFlow-OTA-Updater/2.2",
+            "User-Agent": "DeskFlow-OTA-Updater/4.0",
         }
         gh_tok = self._get_github_token()
         if gh_tok:
@@ -1976,61 +2143,66 @@ class StationControlManager:
         release_url = str(rel.get("html_url") or "")
         assets = rel.get("assets") or []
 
-        def _is_app_bin(a: Dict[str, Any]) -> bool:
-            n = str(a.get("name", "")).lower()
-            return n.endswith(".bin") and not any(x in n for x in ("bootloader", "partitions", "merged"))
-
-        bin_asset = next(
-            (a for a in assets if str(a.get("name", "")) in ("khkt.ino.bin", "firmware_latest.bin")),
-            None,
-        ) or next((a for a in assets if _is_app_bin(a)), None)
-        if not bin_asset or not (bin_asset.get("url") or bin_asset.get("browser_download_url")):
+        bin_asset, checksum_asset = ota_variants.select_release_asset(assets, spec)
+        asset_name = str(bin_asset.get("name") or "")
+        if not asset_name or not (bin_asset.get("url") or bin_asset.get("browser_download_url")):
             raise FileNotFoundError("no_app_bin_asset_in_latest_release")
 
         snap = self.get_station_snapshot()
         esp_ver = str(snap.get("fw_version") or self._ota_status.get("station_fw_version") or "0.0.0")
         server_ver = str(self._ota_status.get("version") or "0.0.0")
 
+        cached_compatible = False
+        if self.get_ota_firmware_path():
+            try:
+                self.validate_cached_ota_firmware(requested_variant=spec.variant)
+                cached_compatible = (self._ota_status.get("filename") == asset_name)
+            except (OtaCompatibilityError, FileNotFoundError):
+                cached_compatible = False
+
         update_available = self._parse_semver(latest_ver) > self._parse_semver(esp_ver)
         server_needs_pull = (
             force
             or not self.get_ota_firmware_path()
+            or not cached_compatible
             or self._parse_semver(latest_ver) > self._parse_semver(server_ver)
         )
 
         pulled = False
         if auto_pull and (server_needs_pull or update_available):
-            asset_api_url = str(bin_asset.get("url") or bin_asset.get("browser_download_url"))
-            dl_headers: Dict[str, str] = {
-                "Accept": "application/octet-stream",
-                "User-Agent": "DeskFlow-OTA-Updater/2.2",
-            }
-            if gh_tok:
-                dl_headers["Authorization"] = f"Bearer {gh_tok}"
-
             async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
-                dl_resp = await client.get(asset_api_url, headers=dl_headers)
-                if dl_resp.status_code in (301, 302, 303, 307, 308) and dl_resp.headers.get("location"):
-                    dl_resp = await client.get(
-                        dl_resp.headers["location"],
-                        headers={"User-Agent": "DeskFlow-OTA-Updater/2.2"},
-                        follow_redirects=True,
-                    )
-                if dl_resp.status_code != 200 or len(dl_resp.content) < 100_000:
-                    raise RuntimeError(f"firmware_download_failed_http_{dl_resp.status_code}")
+                expected_sha256: Optional[str] = None
+                sha_source = "computed_on_download"
+                if checksum_asset is not None:
+                    sums_raw = await self._download_github_asset(client, checksum_asset, gh_tok)
+                    sums_map = ota_variants.parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
+                    expected_sha256 = sums_map.get(asset_name.lower())
+                    if expected_sha256:
+                        sha_source = "release_SHA256SUMS.txt"
+                    else:
+                        raise OtaCompatibilityError(
+                            "sha256_missing_in_checksums",
+                            f"Release SHA256SUMS.txt does not contain a checksum entry for '{asset_name}'.",
+                            {"asset_name": asset_name},
+                        )
+
+                fw_bytes = await self._download_github_asset(client, bin_asset, gh_tok)
 
             await asyncio.to_thread(
                 self.save_ota_firmware,
-                dl_resp.content,
+                fw_bytes,
                 latest_ver,
-                str(bin_asset.get("name") or "khkt.ino.bin"),
+                asset_name,
+                spec.variant,
+                expected_sha256,
+                sha_source,
             )
             pulled = True
 
         flashed = False
         flash_res: Optional[Dict[str, Any]] = None
         if auto_flash and (update_available or force) and self.get_ota_firmware_path():
-            flash_res = self.trigger_ota_flash(public_base_url=public_base_url)
+            flash_res = self.trigger_ota_flash(public_base_url=public_base_url, variant=spec.variant)
             flashed = bool(flash_res.get("success"))
 
         return {
@@ -2040,7 +2212,14 @@ class StationControlManager:
             "latest_version": latest_ver,
             "tag_name": tag,
             "release_url": release_url,
-            "asset_name": bin_asset.get("name"),
+            "asset_name": asset_name,
+            "firmware_variant": spec.variant,
+            "target_mcu": spec.target_mcu,
+            "chip_id": spec.chip_id,
+            "partition_layout": spec.partition_layout,
+            "detection_source": detection_source,
+            "sha256": self._ota_status.get("sha256"),
+            "sha256_verified": bool(self._ota_status.get("sha256_verified")),
             "size_bytes": self._ota_status.get("size_bytes", 0),
             "update_available": update_available,
             "pulled": pulled,
