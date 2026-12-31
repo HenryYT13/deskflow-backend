@@ -35,7 +35,8 @@ ALLOWED_HOSTS: Set[str] = {
     "127.0.0.1:8787",
     "localhost:8787",
     "[::1]:8787",
-    "df.api.thetechdude.io.vn"
+    "df.api.thetechdude.io.vn",
+    "df.api.thetechdude.io.vn:443",
 }
 
 DEV_ORIGINS: Set[str] = {
@@ -144,10 +145,19 @@ def validate_origin(origin: Optional[str]) -> Optional[str]:
     return None
 
 
-def error_response(code: str, status: int = 400, retry_after: Optional[int] = None) -> web.Response:
+def error_response(
+    code: str,
+    status: int = 400,
+    retry_after: Optional[int] = None,
+    details: Optional[Dict[str, Any]] = None,
+) -> web.Response:
     err_dict: Dict[str, Any] = {"code": code}
     if retry_after is not None:
         err_dict["retry_after"] = int(retry_after)
+    if details:
+        for k, v in details.items():
+            if v is not None and k not in err_dict:
+                err_dict[k] = v
 
     headers = {}
     if retry_after is not None:

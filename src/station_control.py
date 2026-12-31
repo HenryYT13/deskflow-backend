@@ -221,6 +221,25 @@ class StationControlManager:
     def __init__(self):
         self._config_lock = threading.RLock()
         self._mqtt_client = None
+        self._mqtt_state: Dict[str, Any] = {
+            "connected": False,
+            "broker": getattr(config, "MQTT_BROKER", "localhost"),
+            "port": getattr(config, "MQTT_PORT", 1883),
+            "public_host": getattr(config, "MQTT_PUBLIC_HOST", "") or None,
+            "public_port": getattr(config, "MQTT_PUBLIC_PORT", getattr(config, "MQTT_PORT", 1883)),
+            "tls": bool(getattr(config, "MQTT_TLS", False)),
+            "auth_enabled": bool(getattr(config, "MQTT_USERNAME", "")),
+            "connect_count": 0,
+            "disconnect_count": 0,
+            "last_connect_at": None,
+            "last_disconnect_at": None,
+            "last_disconnect_rc": None,
+            "last_rx_at": None,
+            "last_tx_at": None,
+            "last_rx_topic": None,
+            "last_tx_topic": None,
+            "subscribed_topics": [],
+        }
         self._groq_client = None
         self.device_status: Dict[str, Any] = {
             "battery_pct": 100,
@@ -357,6 +376,48 @@ class StationControlManager:
     def set_mqtt_client(self, client: Any) -> None:
         self._mqtt_client = client
 
+    def record_mqtt_connect(self, subscribed_topics: Optional[List[str]] = None) -> None:
+        with self._config_lock:
+            self._mqtt_state["connected"] = True
+            self._mqtt_state["connect_count"] = int(self._mqtt_state.get("connect_count", 0)) + 1
+            self._mqtt_state["last_connect_at"] = int(time.time())
+            if subscribed_topics is not None:
+                self._mqtt_state["subscribed_topics"] = list(subscribed_topics)
+
+    def record_mqtt_disconnect(self, rc: Any = None) -> None:
+        with self._config_lock:
+            self._mqtt_state["connected"] = False
+            self._mqtt_state["disconnect_count"] = int(self._mqtt_state.get("disconnect_count", 0)) + 1
+            self._mqtt_state["last_disconnect_at"] = int(time.time())
+            self._mqtt_state["last_disconnect_rc"] = str(rc) if rc is not None else None
+
+    def record_mqtt_rx(self, topic: str) -> None:
+        with self._config_lock:
+            self._mqtt_state["last_rx_at"] = int(time.time())
+            self._mqtt_state["last_rx_topic"] = topic
+
+    def record_mqtt_tx(self, topic: str) -> None:
+        with self._config_lock:
+            self._mqtt_state["last_tx_at"] = int(time.time())
+            self._mqtt_state["last_tx_topic"] = topic
+
+    def get_mqtt_status(self) -> Dict[str, Any]:
+        with self._config_lock:
+            state = dict(self._mqtt_state)
+        client_connected = False
+        if self._mqtt_client is not None and hasattr(self._mqtt_client, "is_connected"):
+            try:
+                client_connected = bool(self._mqtt_client.is_connected())
+            except Exception:
+                client_connected = False
+        state["connected"] = bool(client_connected or state.get("connected"))
+        last_station_seen = self.device_status.get("last_seen")
+        state["station_last_seen"] = int(last_station_seen) if isinstance(last_station_seen, (int, float)) else None
+        state["station_online"] = bool(
+            isinstance(last_station_seen, (int, float)) and (time.time() - last_station_seen) < 90.0
+        )
+        return state
+
     def set_groq_client(self, client: Any) -> None:
         self._groq_client = client
 
@@ -374,14 +435,17 @@ class StationControlManager:
         if groq_client:
             self._groq_client = groq_client
 
-    def mqtt_publish(self, topic: str, payload_str: str, qos: int = 1) -> bool:
+    def mqtt_publish(self, topic: str, payload_str: str, qos: int = 1, retain: bool = False) -> bool:
         if not self._mqtt_client:
             logger.warning(f"[StationControl] MQTT client not configured. Dropped publish to {topic}.")
             return False
         try:
-            res = self._mqtt_client.publish(topic, payload_str, qos=qos)
+            res = self._mqtt_client.publish(topic, payload_str, qos=qos, retain=retain)
             logger.info(f"[StationControl MQTT OUT] Topic: {topic} | Payload: {payload_str}")
-            return getattr(res, "rc", 0) == 0
+            ok = getattr(res, "rc", 0) == 0
+            if ok:
+                self.record_mqtt_tx(topic)
+            return ok
         except Exception as e:
             logger.error(f"[StationControl] MQTT publish error: {e}")
             return False
@@ -873,6 +937,37 @@ class StationControlManager:
         vol = max(0, min(100, int(round(float(volume)))))
         self.mqtt_publish("deskflow/display", json.dumps({"action": "spotify_volume", "volume": vol}))
         return {"success": True, "volume": vol}
+
+    def publish_spotify_update(self, sp_data: Optional[Dict[str, Any]], qos: int = 0) -> bool:
+        """Publishes current Spotify playback state to ESP32 and keeps device_status in sync."""
+        if not isinstance(sp_data, dict):
+            return False
+        track = str(sp_data.get("track") or "Chưa phát nhạc")
+        artist = str(sp_data.get("artist") or "N/A")
+        is_playing = bool(sp_data.get("is_playing", False))
+        self.device_status["spotify_track"] = track
+        self.device_status["spotify_artist"] = artist
+        payload = {
+            "action": "spotify_update",
+            "track": track,
+            "artist": artist,
+            "progress_pct": int(sp_data.get("progress_pct") or 0),
+            "lyric_curr": str(sp_data.get("lyric_curr") or ""),
+            "lyric_next": str(sp_data.get("lyric_next") or ""),
+            "volume": sp_data.get("volume"),
+            "is_playing": is_playing,
+        }
+        return self.mqtt_publish("deskflow/display", json.dumps(payload, ensure_ascii=False), qos=qos)
+
+    def publish_spotify_ack(self, ack: Dict[str, Any], qos: int = 1) -> bool:
+        """Publishes structured Spotify command execution acknowledgement over MQTT."""
+        topic = getattr(config, "TOPIC_SPOTIFY_ACK", "deskflow/spotify/ack")
+        payload = {
+            "action": "spotify_command_ack",
+            "ts": int(time.time()),
+            **ack,
+        }
+        return self.mqtt_publish(topic, json.dumps(payload, ensure_ascii=False), qos=qos)
 
     def set_led(self, action: str) -> Dict[str, Any]:
         """Explicit on/off (plus legacy toggle/blink) for the WS2812B ring."""

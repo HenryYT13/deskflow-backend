@@ -306,7 +306,12 @@ station_control.bind_shared_state(
 
 def mqtt_publish_logged(topic: str, payload: str, qos: int = 1, retain: bool = False):
     logger.info(f"[MQTT OUT] Topic: {topic} | Payload: {payload} | Retain: {retain}")
-    mqtt_client.publish(topic, payload, qos=qos, retain=retain)
+    info = mqtt_client.publish(topic, payload, qos=qos, retain=retain)
+    if getattr(info, "rc", 0) == 0:
+        station_control.record_mqtt_tx(topic)
+    else:
+        logger.warning(f"[MQTT OUT] Publish failed topic={topic} rc={getattr(info, 'rc', None)}")
+    return info
 
 async def trigger_alarm_event(math_q: str, answer: int):
     """Kích hoạt chuông reo dồn dập và chuyển màn hình ST7789 sang Math Alarm"""
@@ -318,8 +323,11 @@ async def trigger_alarm_event(math_q: str, answer: int):
         logger.error(f"[AlarmEngine] Lỗi kích hoạt chuông: {e}")
     logger.info(f"[MATH ALARM HOẠT ĐỘNG] Phép tính: {math_q} = {answer}")
 
-async def handle_pogo_action(action: str):
+async def handle_pogo_action(action: str, payload_data: Optional[dict] = None):
     global current_screen_mode
+    data = payload_data if isinstance(payload_data, dict) else {}
+    req_id = data.get("request_id")
+    device_id = str(data.get("device_id") or "").strip() or None
 
     if action == "hold_play":
         modes_cycle = ["main", "stats", "tkb", "calendar", "weather", "lyrics", "notes", "countdown", "clock"]
@@ -387,48 +395,150 @@ async def handle_pogo_action(action: str):
         if tkb_payload:
             mqtt_publish_logged("deskflow/schedule", json.dumps(tkb_payload, ensure_ascii=False))
 
-    elif action == "press_play":
-        spotify_service.play_pause_toggle()
-    elif action == "press_next":
-        spotify_service.next_track()
-    elif action == "press_prev":
-        spotify_service.previous_track()
+    elif action in (
+        "press_play",
+        "press_next",
+        "press_prev",
+        "spotify_play",
+        "spotify_pause",
+        "spotify_toggle",
+        "spotify_next",
+        "spotify_prev",
+        "spotify_seek",
+        "spotify_transfer",
+    ):
+        try:
+            if action in ("press_play", "spotify_toggle"):
+                res = await asyncio.to_thread(spotify_service.play_pause_toggle, device_id)
+                cmd_name = res.get("command", "toggle") if isinstance(res, dict) else "toggle"
+            elif action == "spotify_play":
+                res = await asyncio.to_thread(spotify_service.start_playback, device_id)
+                cmd_name = "play"
+            elif action == "spotify_pause":
+                res = await asyncio.to_thread(spotify_service.pause_playback, device_id)
+                cmd_name = "pause"
+            elif action in ("press_next", "spotify_next"):
+                res = await asyncio.to_thread(spotify_service.next_track, device_id)
+                cmd_name = "next"
+            elif action in ("press_prev", "spotify_prev"):
+                res = await asyncio.to_thread(spotify_service.previous_track, device_id)
+                cmd_name = "previous"
+            elif action == "spotify_seek":
+                res = await asyncio.to_thread(spotify_service.seek_track, data.get("position_ms"), device_id)
+                cmd_name = "seek"
+            else:
+                force_play = bool(data.get("play", data.get("force_play", True)))
+                res = await asyncio.to_thread(spotify_service.transfer_playback_device, device_id or "", force_play)
+                cmd_name = "transfer"
+
+            await asyncio.sleep(0.2)
+            updated = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if isinstance(updated, dict):
+                station_control.publish_spotify_update(updated, qos=0)
+            station_control.publish_spotify_ack({
+                "source": "mqtt",
+                "action_in": action,
+                "command": cmd_name,
+                "request_id": req_id,
+                "success": True,
+                "device": (res.get("device") or {}).get("name") if isinstance(res, dict) else None,
+                "is_playing": (updated or {}).get("is_playing"),
+                "volume": (updated or {}).get("volume"),
+            })
+        except spotify_service.SpotifyControlError as e:
+            logger.warning(
+                "[MQTT Spotify] action=%s failed: code=%s status=%s reason=%s",
+                action, e.code, e.status, e.reason,
+            )
+            station_control.publish_spotify_ack({
+                "source": "mqtt",
+                "action_in": action,
+                "command": action,
+                "request_id": req_id,
+                "success": False,
+                "error": e.code,
+                "reason": e.reason,
+            })
+        except Exception as e:
+            logger.error(f"[MQTT Spotify] Unexpected error on action={action}: {e}")
+            station_control.publish_spotify_ack({
+                "source": "mqtt",
+                "action_in": action,
+                "command": action,
+                "request_id": req_id,
+                "success": False,
+                "error": "playback_command_failed",
+            })
     elif action in ("volume_up", "volume_down"):
         # Station hardware menu volume stepper (±5%), clamped 0-100.
         delta = 5 if action == "volume_up" else -5
-        # Blocking Spotify calls run off the event loop thread.
-        current = await asyncio.to_thread(spotify_service.get_current_volume)
-        base = current if current is not None else 50
-        new_volume = max(0, min(100, base + delta))
-        await asyncio.to_thread(spotify_service.set_playback_volume, new_volume)
-        # Echo the authoritative value back so the OLED menu and every app agree.
-        station_control.set_spotify_volume(new_volume)
-        logger.info(f"[Station Menu] Spotify volume -> {new_volume}% ({action})")
+        try:
+            current = await asyncio.to_thread(spotify_service.get_current_volume)
+            base = current if current is not None else 50
+            new_volume = max(0, min(100, base + delta))
+            res = await asyncio.to_thread(spotify_service.set_playback_volume, new_volume, device_id)
+            effective = int(res.get("volume", new_volume)) if isinstance(res, dict) else new_volume
+            station_control.set_spotify_volume(effective)
+            station_control.publish_spotify_ack({
+                "source": "mqtt",
+                "action_in": action,
+                "command": "volume",
+                "request_id": req_id,
+                "success": True,
+                "volume": effective,
+            })
+            logger.info(f"[Station Menu] Spotify volume -> {effective}% ({action})")
+        except spotify_service.SpotifyControlError as e:
+            logger.warning("[Station Menu] Spotify volume %s rejected: code=%s reason=%s", action, e.code, e.reason)
+            station_control.publish_spotify_ack({
+                "source": "mqtt",
+                "action_in": action,
+                "command": "volume",
+                "request_id": req_id,
+                "success": False,
+                "error": e.code,
+                "reason": e.reason,
+            })
+
+MQTT_SUBSCRIBED_TOPICS = [
+    config.TOPIC_STATUS_UPDATE,
+    config.TOPIC_MATH_TRIGGER,
+    config.TOPIC_BATTERY_ALERT,
+    "deskflow/laptop_stats",
+    "deskflow/button_action",
+    "deskflow/device_watchdog",
+    "deskflow/browser_audit",
+    "deskflow/clock_style_ack",
+    "deskflow/clock_style_request",
+    "deskflow/hardware_settings_ack",
+    "deskflow/hardware_settings_request",
+    "deskflow/pair_request",
+    "deskflow/screenshot",
+    "deskflow/system/restart",
+    "deskflow/serial/log",
+]
 
 def on_connect(client, userdata, flags, rc, properties=None):
     if rc == 0:
         logger.info("[MQTT] Kết nối Broker thành công! Tiến hành Subscribe topics...")
-        client.subscribe(config.TOPIC_STATUS_UPDATE)
-        client.subscribe(config.TOPIC_MATH_TRIGGER)
-        client.subscribe(config.TOPIC_BATTERY_ALERT)
-        client.subscribe("deskflow/laptop_stats")
-        client.subscribe("deskflow/button_action")
-        client.subscribe("deskflow/device_watchdog")
-        client.subscribe("deskflow/browser_audit")
-        client.subscribe("deskflow/clock_style_ack")
-        client.subscribe("deskflow/clock_style_request")
-        client.subscribe("deskflow/hardware_settings_ack")
-        client.subscribe("deskflow/hardware_settings_request")
-        client.subscribe("deskflow/pair_request")
-        client.subscribe("deskflow/screenshot")
-        client.subscribe("deskflow/system/restart")
-        client.subscribe("deskflow/serial/log")
+        for topic in MQTT_SUBSCRIBED_TOPICS:
+            client.subscribe(topic)
+        station_control.record_mqtt_connect(MQTT_SUBSCRIBED_TOPICS)
     else:
         logger.error(f"[MQTT Error] Lỗi kết nối Broker: rc={rc}")
+        station_control.record_mqtt_disconnect(rc)
+
+def on_disconnect(client, userdata, disconnect_flags, rc, properties=None):
+    station_control.record_mqtt_disconnect(rc)
+    if rc != 0:
+        logger.warning(f"[MQTT] Mất kết nối Broker bất thường (rc={rc}); paho đang tự kết nối lại...")
+    else:
+        logger.info("[MQTT] Đã ngắt kết nối Broker.")
 
 def on_message(client, userdata, msg):
     payload_str = msg.payload.decode("utf-8")
     topic = msg.topic
+    station_control.record_mqtt_rx(topic)
     logger.info(f"[MQTT IN] Topic: {topic} | Payload: {payload_str}")
 
     try:
@@ -485,8 +595,10 @@ def on_message(client, userdata, msg):
         laptop_status.update(data)
         laptop_status["last_seen"] = time.time()
     elif topic == "deskflow/button_action":
+        if data.get("source") == "backend":
+            return
         action = data.get("action")
-        asyncio.run_coroutine_threadsafe(handle_pogo_action(action), bot.loop)
+        asyncio.run_coroutine_threadsafe(handle_pogo_action(action, data), bot.loop)
     elif topic == "deskflow/device_watchdog":
         is_net = data.get("internet", False)
         logger.info(f"[ESP32 Local Watchdog] Internet: {'ONLINE' if is_net else 'OFFLINE'}")
@@ -568,9 +680,18 @@ async def handle_battery_event(alert_type: str, pct: int):
         await user.send(embed=embed)
 
 mqtt_client.on_connect = on_connect
+mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
-mqtt_client.connect(config.MQTT_BROKER, config.MQTT_PORT, 60)
-mqtt_client.loop_start()
+mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
+if config.MQTT_USERNAME:
+    mqtt_client.username_pw_set(config.MQTT_USERNAME, config.MQTT_PASSWORD or None)
+if config.MQTT_TLS:
+    mqtt_client.tls_set()
+try:
+    mqtt_client.connect_async(config.MQTT_BROKER, config.MQTT_PORT, 60)
+    mqtt_client.loop_start()
+except Exception as mqtt_boot_err:
+    logger.error(f"[MQTT] Lỗi khởi tạo kết nối Broker ({config.MQTT_BROKER}:{config.MQTT_PORT}): {mqtt_boot_err}")
 
 # ================= DISCORD BOT =================
 class DeskFlowBot(discord.Client):
@@ -634,26 +755,24 @@ class DeskFlowBot(discord.Client):
         await super().close()
 
     async def spotify_sync_task(self):
-        last_sent_lyric = None
+        last_sent_sig = None
         while True:
             try:
                 sp_data = await asyncio.to_thread(spotify_service.get_current_playing)
-                if sp_data and sp_data.get("is_playing"):
+                if isinstance(sp_data, dict):
+                    track = sp_data.get("track", "") or ""
+                    artist = sp_data.get("artist", "") or ""
+                    is_playing = bool(sp_data.get("is_playing", False))
                     curr_lyric = sp_data.get("lyric_curr", "") or ""
-                    if curr_lyric != last_sent_lyric or current_screen_mode == "lyrics":
-                        last_sent_lyric = curr_lyric
-                        payload = {
-                            "action": "spotify_update",
-                            "track": sp_data.get("track", "") or "",
-                            "artist": sp_data.get("artist", "") or "",
-                            "progress_pct": sp_data.get("progress_pct", 0),
-                            "lyric_curr": curr_lyric,
-                            "lyric_next": sp_data.get("lyric_next", "") or "",
-                            "volume": sp_data.get("volume"),
-                            "is_playing": True
-                        }
+                    volume = sp_data.get("volume")
+                    device_status["spotify_track"] = track
+                    device_status["spotify_artist"] = artist
+                    sig = (track, artist, is_playing, curr_lyric, volume)
+                    should_publish = (sig != last_sent_sig) or (is_playing and current_screen_mode == "lyrics")
+                    if should_publish:
+                        last_sent_sig = sig
                         if mqtt_client and mqtt_client.is_connected():
-                            mqtt_publish_logged("deskflow/display", json.dumps(payload, ensure_ascii=False), qos=0)
+                            station_control.publish_spotify_update(sp_data, qos=0)
             except Exception as e:
                 logger.debug(f"[Spotify Sync Guard] {e}")
             await asyncio.sleep(1.0)
@@ -1104,7 +1223,7 @@ async def cmd_next(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     try:
         await handle_pogo_action("press_next")
-        mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_next"}))
+        mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_next", "source": "backend"}))
         await interaction.followup.send("⏭️ Đã chuyển sang bài hát tiếp theo!", ephemeral=True)
     except Exception as e:
         logger.error(f"[Command Error] /next: {e}")
@@ -1115,7 +1234,7 @@ async def cmd_previous(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     try:
         await handle_pogo_action("press_prev")
-        mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_prev"}))
+        mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_prev", "source": "backend"}))
         await interaction.followup.send("⏮️ Đã quay lại bài hát trước đó!", ephemeral=True)
     except Exception as e:
         logger.error(f"[Command Error] /previous: {e}")
@@ -1133,11 +1252,11 @@ async def cmd_play_pause(interaction: discord.Interaction, mode: Optional[app_co
     try:
         if chosen_mode == "hold":
             await handle_pogo_action("hold_play")
-            mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "hold_play"}))
+            mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "hold_play", "source": "backend"}))
             await interaction.followup.send(f"🔄 Đã giữ nút Play: Màn hình trạm chuyển sang view **{current_screen_mode.upper()}**", ephemeral=True)
         else:
             await handle_pogo_action("press_play")
-            mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_play"}))
+            mqtt_publish_logged("deskflow/button_action", json.dumps({"action": "press_play", "source": "backend"}))
             await interaction.followup.send("⏯️ Đã đảo trạng thái Play / Pause Spotify!", ephemeral=True)
     except Exception as e:
         logger.error(f"[Command Error] /play_pause: {e}")

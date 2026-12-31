@@ -74,10 +74,21 @@ class AppApiHandler:
 
     # --- Health ---
     async def handle_health(self, request: web.Request) -> web.Response:
+        mqtt_st = station_control.get_mqtt_status()
         return web.json_response({
             "status": "healthy",
             "service": "deskflow-unified-backend",
-            "version": "2.4.1"
+            "version": "2.4.1",
+            "mqtt_connected": bool(mqtt_st.get("connected")),
+            "station_online": bool(mqtt_st.get("station_online")),
+            "spotify_connected": bool(spotify_service.sp_client),
+        })
+
+    async def handle_mqtt_status(self, request: web.Request) -> web.Response:
+        await self._authenticate(request, required_scope="control")
+        return web.json_response({
+            "success": True,
+            "mqtt": station_control.get_mqtt_status(),
         })
 
     async def handle_service_restart(self, request: web.Request) -> web.Response:
@@ -1145,37 +1156,112 @@ class AppApiHandler:
             logger.error(f"[AppAPI] Error fetching Spotify status: {e}")
             return error_response("spotify_unavailable", status=503)
 
+    async def handle_spotify_diagnostics(self, request: web.Request) -> web.Response:
+        await self._authenticate(request, required_scope="spotify")
+        diag = await asyncio.to_thread(spotify_service.get_diagnostics)
+        return web.json_response({
+            "success": True,
+            "spotify": diag,
+            "mqtt": station_control.get_mqtt_status(),
+        })
+
     async def handle_spotify_playback(self, request: web.Request) -> web.Response:
-        await self._authenticate(request)
+        await self._authenticate(request, required_scope="spotify")
         data = await self._parse_json(request)
         command = data.get("command")
         if not command or not isinstance(command, str):
             return error_response("invalid_command", status=400)
 
         cmd = command.strip().lower()
+        device_id = str(data.get("device_id") or "").strip() or None
         try:
-            if cmd in ("play", "pause", "toggle"):
-                await asyncio.to_thread(spotify_service.play_pause_toggle)
+            if cmd == "play":
+                cmd_res = await asyncio.to_thread(spotify_service.start_playback, device_id)
+            elif cmd == "pause":
+                cmd_res = await asyncio.to_thread(spotify_service.pause_playback, device_id)
+            elif cmd == "toggle":
+                cmd_res = await asyncio.to_thread(spotify_service.play_pause_toggle, device_id)
             elif cmd == "next":
-                await asyncio.to_thread(spotify_service.next_track)
+                cmd_res = await asyncio.to_thread(spotify_service.next_track, device_id)
             elif cmd in ("prev", "previous"):
-                await asyncio.to_thread(spotify_service.previous_track)
+                cmd_res = await asyncio.to_thread(spotify_service.previous_track, device_id)
+            elif cmd == "seek":
+                if "position_ms" not in data:
+                    return error_response("position_ms_required", status=400)
+                cmd_res = await asyncio.to_thread(spotify_service.seek_track, data.get("position_ms"), device_id)
             else:
                 return error_response("unsupported_playback_command", status=400)
 
-            # Return updated status immediately
+            # Spotify playback state can take ~200ms to reflect mutations
+            await asyncio.sleep(0.2)
             updated_status = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if isinstance(updated_status, dict):
+                station_control.publish_spotify_update(updated_status, qos=0)
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": cmd,
+                "success": True,
+                "device": (cmd_res.get("device") or {}).get("name") if isinstance(cmd_res, dict) else None,
+                "is_playing": (updated_status or {}).get("is_playing"),
+                "volume": (updated_status or {}).get("volume"),
+            })
             return web.json_response({
                 "success": True,
                 "command": cmd,
-                "status": updated_status
+                "result": cmd_res,
+                "status": updated_status,
             })
+        except spotify_service.SpotifyControlError as e:
+            logger.warning(
+                "[AppAPI] Spotify playback '%s' rejected: code=%s status=%s reason=%s",
+                cmd, e.code, e.status, e.reason,
+            )
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": cmd,
+                "success": False,
+                "error": e.code,
+                "reason": e.reason,
+            })
+            return error_response(e.code, status=e.status, retry_after=e.retry_after, details=e.to_error_details())
         except Exception as e:
             logger.error(f"[AppAPI] Spotify playback command failed: {e}")
             return error_response("playback_command_failed", status=500)
 
+    async def handle_spotify_seek(self, request: web.Request) -> web.Response:
+        await self._authenticate(request, required_scope="spotify")
+        data = await self._parse_json(request)
+        if "position_ms" not in data:
+            return error_response("position_ms_required", status=400)
+        device_id = str(data.get("device_id") or "").strip() or None
+        try:
+            cmd_res = await asyncio.to_thread(spotify_service.seek_track, data.get("position_ms"), device_id)
+            await asyncio.sleep(0.2)
+            updated_status = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if isinstance(updated_status, dict):
+                station_control.publish_spotify_update(updated_status, qos=0)
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": "seek",
+                "position_ms": cmd_res.get("position_ms"),
+                "success": True,
+            })
+            return web.json_response({
+                "success": True,
+                "command": "seek",
+                "position_ms": cmd_res.get("position_ms"),
+                "result": cmd_res,
+                "status": updated_status,
+            })
+        except spotify_service.SpotifyControlError as e:
+            logger.warning("[AppAPI] Spotify seek rejected: code=%s status=%s reason=%s", e.code, e.status, e.reason)
+            return error_response(e.code, status=e.status, retry_after=e.retry_after, details=e.to_error_details())
+        except Exception as e:
+            logger.error(f"[AppAPI] Spotify seek failed: {e}")
+            return error_response("playback_command_failed", status=500)
+
     async def handle_spotify_volume(self, request: web.Request) -> web.Response:
-        await self._authenticate(request)
+        await self._authenticate(request, required_scope="spotify")
         data = await self._parse_json(request)
         raw_vol = data.get("volume")
 
@@ -1189,19 +1275,42 @@ class AppApiHandler:
         except (ValueError, TypeError):
             return error_response("volume_must_be_integer_0_100", status=400)
 
+        device_id = str(data.get("device_id") or "").strip() or None
         try:
-            await asyncio.to_thread(spotify_service.set_playback_volume, vol)
-            # Read back so we can tell the caller whether Spotify really changed.
-            applied = await asyncio.to_thread(spotify_service.get_current_volume)
-            effective = vol if applied is None else int(applied)
+            res = await asyncio.to_thread(spotify_service.set_playback_volume, vol, device_id)
+            effective = int(res.get("volume", vol)) if isinstance(res, dict) else vol
+            applied = bool(res.get("applied", True)) if isinstance(res, dict) else True
             # Mirror the AUTHORITATIVE value to the ESP32 and every app.
             station_control.set_spotify_volume(effective)
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": "volume",
+                "success": True,
+                "volume": effective,
+                "requested": vol,
+                "applied": applied,
+            })
             return web.json_response({
                 "success": True,
                 "volume": effective,
                 "requested": vol,
-                "applied": applied is None or abs(effective - vol) <= 1,
+                "applied": applied,
+                "device": res.get("device") if isinstance(res, dict) else None,
             })
+        except spotify_service.SpotifyControlError as e:
+            logger.warning(
+                "[AppAPI] Spotify volume=%d rejected: code=%s status=%s reason=%s",
+                vol, e.code, e.status, e.reason,
+            )
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": "volume",
+                "success": False,
+                "requested": vol,
+                "error": e.code,
+                "reason": e.reason,
+            })
+            return error_response(e.code, status=e.status, retry_after=e.retry_after, details=e.to_error_details())
         except Exception as e:
             logger.error(f"[AppAPI] Failed to set volume: {e}")
             return error_response("volume_change_failed", status=500)
@@ -1999,11 +2108,26 @@ class AppApiHandler:
         dev_id = str(data.get("device_id") or "").strip()
         if not dev_id:
             return error_response("device_id_required", status=400)
+        force_play = bool(data.get("play", data.get("force_play", True)))
         try:
-            res = await asyncio.to_thread(spotify_service.transfer_playback_device, dev_id, True)
-            return web.json_response(res)
+            res = await asyncio.to_thread(spotify_service.transfer_playback_device, dev_id, force_play)
+            await asyncio.sleep(0.25)
+            updated_status = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if isinstance(updated_status, dict):
+                station_control.publish_spotify_update(updated_status, qos=0)
+            station_control.publish_spotify_ack({
+                "source": "http",
+                "command": "transfer",
+                "device_id": dev_id,
+                "success": True,
+            })
+            return web.json_response({**res, "status": updated_status})
+        except spotify_service.SpotifyControlError as e:
+            logger.warning("[AppAPI] Spotify transfer rejected: code=%s status=%s reason=%s", e.code, e.status, e.reason)
+            return error_response(e.code, status=e.status, retry_after=e.retry_after, details=e.to_error_details())
         except Exception as e:
-            return error_response(f"transfer_failed: {e}", status=500)
+            logger.error(f"[AppAPI] Spotify transfer failed: {e}")
+            return error_response("transfer_failed", status=500)
 
     # --- (#157) GitHub & Vercel Webhooks -> LED Flash + Push ---
     async def handle_webhook_github(self, request: web.Request) -> web.Response:
@@ -2042,8 +2166,9 @@ class AppApiHandler:
 def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     handler = AppApiHandler(auth=auth)
 
-    # Health
+    # Health & Diagnostics
     app.router.add_get("/api/app/health", handler.handle_health)
+    app.router.add_get("/api/app/mqtt/status", handler.handle_mqtt_status)
 
     # Donations are backend-authoritative. The webhook handler validates SePay's
     # HMAC before parsing the body and never exposes a provider secret to clients.
@@ -2148,12 +2273,14 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
 
     # Spotify
     app.router.add_get("/api/app/spotify/status", handler.handle_spotify_status)
+    app.router.add_get("/api/app/spotify/diagnostics", handler.handle_spotify_diagnostics)
     app.router.add_get("/api/app/spotify/stats", handler.handle_spotify_stats)
     app.router.add_get("/api/app/spotify/queue", handler.handle_spotify_queue)
     app.router.add_get("/api/app/spotify/history", handler.handle_spotify_history)
     app.router.add_get("/api/app/spotify/devices", handler.handle_spotify_devices)
     app.router.add_post("/api/app/spotify/transfer", handler.handle_spotify_transfer)
     app.router.add_post("/api/app/spotify/playback", handler.handle_spotify_playback)
+    app.router.add_post("/api/app/spotify/seek", handler.handle_spotify_seek)
     app.router.add_post("/api/app/spotify/volume", handler.handle_spotify_volume)
 
     # Google Calendar (OAuth 2.0 + Private iCal)
