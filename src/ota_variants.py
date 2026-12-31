@@ -6,13 +6,26 @@ import hashlib
 import os
 import re
 import struct
+import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
 ESP_IMAGE_HEADER_MAGIC = 0xE9
 ESP_APP_DESC_MAGIC = 0xABCD5432
 MIN_APP_BINARY_BYTES = 32_768  # 32 KiB floor for real ESP-IDF/Arduino app images
+
+# Provisioned DeskFlow OTA Root Public Key v1 (91-byte DER SPKI P-256 — public key only)
+DESKFLOW_OTA_TRUST_ROOT_SPKI_HEX = (
+    "3059301306072a8648ce3d020106082a8648ce3d03010703420004"
+    "20d57321714d5d2e7e90838b9d057db3fa440dfb44c59dbd147f82"
+    "5c174ed1465c16d4f4046e1855bca89fe4968857942d7510a7618f"
+    "f5b10ee2bb25822d7216"
+)
+DESKFLOW_OTA_TRUST_ROOT_KEY_ID = "ead333f444e465a87beb43dc930d4e0c24354e77459a91216078605849726f7d"
 
 CHIP_ID_TO_MCU: Dict[int, str] = {
     0: "esp32",
@@ -390,4 +403,122 @@ def validate_firmware_for_variant(
         "partition_layout": spec.partition_layout,
         "max_slot_bytes": effective_slot_limit,
         "sha256_verified": sha256_verified,
+    }
+
+
+def select_release_manifest_asset(
+    assets: List[Dict[str, Any]],
+    spec: FirmwareVariantSpec,
+) -> Optional[Dict[str, Any]]:
+    """Finds the matching signed .manifest asset for spec in a GitHub Release."""
+    for asset in assets:
+        name = str(asset.get("name") or "").lower()
+        if not name.endswith(".manifest"):
+            continue
+        inferred = infer_variant_from_filename(name)
+        if inferred == spec.variant:
+            return asset
+    return None
+
+
+def parse_and_verify_signed_manifest(
+    manifest_bytes: bytes,
+    spec: FirmwareVariantSpec,
+    expected_sha256: str,
+    expected_size_bytes: int,
+    trusted_spki_der: Optional[bytes] = None,
+    now_ts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Parses a DeskFlow OTA 1 ASCII manifest and cryptographically verifies its ECDSA P-256 signature."""
+    if not manifest_bytes or len(manifest_bytes) > 512:
+        raise OtaCompatibilityError("manifest_malformed", "Signed OTA manifest is empty or exceeds 512 bytes.")
+    try:
+        text = manifest_bytes.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise OtaCompatibilityError("manifest_malformed", f"Signed OTA manifest is not valid ASCII: {exc}")
+
+    lines = text.split("\n")
+    if not text.endswith("\n") or len(lines) != 11 or lines[-1] != "":
+        raise OtaCompatibilityError("manifest_malformed", "Signed OTA manifest must contain exactly 10 LF-terminated lines.")
+    lines = lines[:-1]
+    if lines[0] != "DeskFlow OTA 1":
+        raise OtaCompatibilityError("manifest_malformed", "Unsupported manifest header (expected 'DeskFlow OTA 1').")
+
+    expected_keys = [
+        "target", "version", "security_version", "size_bytes",
+        "sha256", "key_id", "issued_at", "expires_at", "signature",
+    ]
+    fields: Dict[str, str] = {}
+    for line, key in zip(lines[1:], expected_keys):
+        prefix = f"{key}="
+        if not line.startswith(prefix):
+            raise OtaCompatibilityError("manifest_malformed", f"Expected '{prefix}' field in signed OTA manifest.")
+        fields[key] = line[len(prefix):]
+
+    expected_target = "esp32-s3" if spec.target_mcu == "esp32s3" else "esp32-classic"
+    if fields["target"] != expected_target:
+        raise OtaCompatibilityError(
+            "manifest_target_mismatch",
+            f"Manifest target '{fields['target']}' does not match station target '{expected_target}'.",
+        )
+
+    size_val = int(fields["size_bytes"])
+    sec_ver = int(fields["security_version"])
+    issued_at = int(fields["issued_at"])
+    expires_at = int(fields["expires_at"])
+    if size_val != expected_size_bytes:
+        raise OtaCompatibilityError(
+            "manifest_size_mismatch",
+            f"Manifest size_bytes ({size_val}) does not match firmware size ({expected_size_bytes}).",
+        )
+    if fields["sha256"].lower() != expected_sha256.lower():
+        raise OtaCompatibilityError(
+            "manifest_sha256_mismatch",
+            "Manifest SHA-256 does not match downloaded firmware binary.",
+        )
+
+    spki = trusted_spki_der if trusted_spki_der is not None else bytes.fromhex(DESKFLOW_OTA_TRUST_ROOT_SPKI_HEX)
+    expected_key_id = hashlib.sha256(spki).hexdigest()
+    if fields["key_id"].lower() != expected_key_id:
+        raise OtaCompatibilityError(
+            "manifest_unknown_key",
+            f"Manifest key_id '{fields['key_id']}' does not match trusted root '{expected_key_id}'.",
+        )
+
+    check_now = int(time.time()) if now_ts is None else int(now_ts)
+    if check_now >= expires_at or expires_at <= issued_at or (expires_at - issued_at) > 604800:
+        raise OtaCompatibilityError("manifest_time_invalid", "Signed OTA manifest validity window is invalid or expired.")
+
+    try:
+        sig_der = bytes.fromhex(fields["signature"])
+    except ValueError as exc:
+        raise OtaCompatibilityError("manifest_signature_invalid", f"Invalid hex signature: {exc}")
+
+    signed_payload = ("\n".join(lines[:-1]) + "\n").encode("ascii")
+    with tempfile.TemporaryDirectory(prefix="deskflow-verify-") as tmpdir:
+        p = Path(tmpdir)
+        (p / "pub.der").write_bytes(spki)
+        (p / "msg.txt").write_bytes(signed_payload)
+        (p / "sig.der").write_bytes(sig_der)
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(p / "pub.der"), "-keyform", "DER",
+             "-signature", str(p / "sig.der"), str(p / "msg.txt")],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise OtaCompatibilityError(
+                "manifest_signature_invalid",
+                "ECDSA P-256 signature verification failed for OTA manifest.",
+            )
+
+    return {
+        "target": fields["target"],
+        "version": fields["version"],
+        "security_version": sec_ver,
+        "size_bytes": size_val,
+        "sha256": fields["sha256"].lower(),
+        "key_id": fields["key_id"].lower(),
+        "issued_at": issued_at,
+        "expires_at": expires_at,
     }

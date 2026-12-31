@@ -1885,6 +1885,63 @@ class StationControlManager:
         bin_path = os.path.join(self._ota_dir, "firmware_latest.bin")
         return bin_path if os.path.exists(bin_path) else None
 
+    def get_ota_manifest_path(self, requested_variant: Optional[str] = None) -> Optional[str]:
+        manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
+        if not os.path.exists(manifest_path):
+            return None
+        if requested_variant:
+            spec, _ = self.get_station_ota_target(requested_variant=requested_variant)
+            cached_var = self._ota_status.get("firmware_variant")
+            if cached_var and cached_var != spec.variant:
+                raise OtaCompatibilityError(
+                    "cached_variant_mismatch",
+                    f"Cached OTA manifest is for '{cached_var}', not requested variant '{spec.variant}'.",
+                    {"cached_variant": cached_var, "requested_variant": spec.variant},
+                )
+        return manifest_path
+
+    def save_ota_manifest(
+        self,
+        manifest_bytes: bytes,
+        spec: ota_variants.FirmwareVariantSpec,
+        expected_sha256: str,
+        expected_size_bytes: int,
+    ) -> Dict[str, Any]:
+        verified_manifest = ota_variants.parse_and_verify_signed_manifest(
+            manifest_bytes=manifest_bytes,
+            spec=spec,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+        )
+        os.makedirs(self._ota_dir, exist_ok=True)
+        manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
+        with open(manifest_path, "wb") as f:
+            f.write(manifest_bytes)
+        meta_path = os.path.join(self._ota_dir, "ota_meta.json")
+        self._ota_status.update({
+            "has_signed_manifest": True,
+            "manifest_key_id": verified_manifest["key_id"],
+            "manifest_security_version": verified_manifest["security_version"],
+            "manifest_issued_at": verified_manifest["issued_at"],
+            "manifest_expires_at": verified_manifest["expires_at"],
+        })
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                meta.update({
+                    "has_signed_manifest": True,
+                    "manifest_key_id": verified_manifest["key_id"],
+                    "manifest_security_version": verified_manifest["security_version"],
+                    "manifest_issued_at": verified_manifest["issued_at"],
+                    "manifest_expires_at": verified_manifest["expires_at"],
+                })
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, indent=2)
+            except Exception:
+                pass
+        return verified_manifest
+
     def set_station_ota_target(self, variant: str) -> Dict[str, Any]:
         """Persists the intended hardware firmware variant in station_settings.json."""
         spec, _ = ota_variants.detect_station_variant(requested_variant=variant)
@@ -2016,7 +2073,9 @@ class StationControlManager:
             "cached_binary_compatible": cached_compatible,
             "compatibility_error": compatibility_error,
             "available_variants": list(FIRMWARE_VARIANTS.keys()),
-            "ota_verification_mode": "signed_manifest_required",
+            "has_signed_manifest": bool(self.get_ota_manifest_path() and self._ota_status.get("has_signed_manifest")),
+            "ota_trust_root_key_id": ota_variants.DESKFLOW_OTA_TRUST_ROOT_KEY_ID,
+            "ota_verification_mode": "ecdsa_p256_manifest_v1" if self.get_ota_manifest_path() else "signed_manifest_required",
             "ota_verification_note": verification_note,
         }
 
@@ -2144,6 +2203,7 @@ class StationControlManager:
         assets = rel.get("assets") or []
 
         bin_asset, checksum_asset = ota_variants.select_release_asset(assets, spec)
+        manifest_asset = ota_variants.select_release_manifest_asset(assets, spec)
         asset_name = str(bin_asset.get("name") or "")
         if not asset_name or not (bin_asset.get("url") or bin_asset.get("browser_download_url")):
             raise FileNotFoundError("no_app_bin_asset_in_latest_release")
@@ -2187,8 +2247,11 @@ class StationControlManager:
                         )
 
                 fw_bytes = await self._download_github_asset(client, bin_asset, gh_tok)
+                manifest_bytes: Optional[bytes] = None
+                if manifest_asset is not None:
+                    manifest_bytes = await self._download_github_asset(client, manifest_asset, gh_tok)
 
-            await asyncio.to_thread(
+            saved_meta = await asyncio.to_thread(
                 self.save_ota_firmware,
                 fw_bytes,
                 latest_ver,
@@ -2197,6 +2260,19 @@ class StationControlManager:
                 expected_sha256,
                 sha_source,
             )
+            if manifest_bytes is not None:
+                await asyncio.to_thread(
+                    self.save_ota_manifest,
+                    manifest_bytes,
+                    spec,
+                    saved_meta["sha256"],
+                    saved_meta["size_bytes"],
+                )
+            else:
+                self._ota_status["has_signed_manifest"] = False
+                old_manifest = os.path.join(self._ota_dir, "manifest_latest.txt")
+                if os.path.exists(old_manifest):
+                    os.unlink(old_manifest)
             pulled = True
 
         flashed = False

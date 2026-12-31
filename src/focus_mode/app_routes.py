@@ -566,8 +566,31 @@ class AppApiHandler:
         bin_path = station_control.get_ota_firmware_path()
         if not bin_path:
             return web.Response(status=404, text="No OTA firmware uploaded")
+        variant = request.query.get("variant")
+        if variant:
+            try:
+                station_control.validate_cached_ota_firmware(requested_variant=variant)
+            except OtaCompatibilityError as ce:
+                return error_response(ce.code, status=409, details={"message": ce.message, **ce.details})
         fname = str(station_control.get_ota_status().get("filename") or "deskflow-esp32.bin")
         return web.FileResponse(bin_path, headers={"Content-Disposition": f"attachment; filename={fname}"})
+
+    async def handle_ota_manifest_download(self, request: web.Request) -> web.Response:
+        variant = request.query.get("variant")
+        try:
+            manifest_path = station_control.get_ota_manifest_path(requested_variant=variant)
+        except OtaCompatibilityError as ce:
+            return error_response(ce.code, status=409, details={"message": ce.message, **ce.details})
+        if not manifest_path:
+            return error_response("manifest_unavailable", status=404)
+        with open(manifest_path, "rb") as f:
+            raw = f.read()
+        return web.Response(
+            body=raw,
+            content_type="text/plain",
+            charset="ascii",
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_ota_flash(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
@@ -2310,6 +2333,7 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     app.router.add_post("/api/app/control/ota/check-update", handler.handle_ota_check_update)
     app.router.add_post("/api/app/control/ota/upload", handler.handle_ota_upload)
     app.router.add_get("/api/app/control/ota/firmware.bin", handler.handle_ota_firmware_download)
+    app.router.add_get("/api/app/control/ota/manifest", handler.handle_ota_manifest_download)
     app.router.add_post("/api/app/control/ota/flash", handler.handle_ota_flash)
     app.router.add_post("/api/app/station/ota-trigger", handler.handle_station_ota_trigger)
     app.router.add_get("/api/app/control/clock-style", handler.handle_clock_style_get)

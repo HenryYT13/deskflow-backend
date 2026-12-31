@@ -278,6 +278,74 @@ class TestBinaryCompatibilityValidation(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "sha256_mismatch")
 
+    def test_signed_ecdsa_p256_manifest_verification_and_rejection(self):
+        import subprocess
+        import time
+
+        s3_bin = make_synthetic_esp_app_bin(chip_id=9, size=40_960)
+        sha = hashlib.sha256(s3_bin).hexdigest()
+        now = int(time.time())
+
+        with tempfile.TemporaryDirectory() as td:
+            key_pem = os.path.join(td, "test.pem")
+            pub_der = os.path.join(td, "test.pub.der")
+            msg_path = os.path.join(td, "msg.txt")
+            subprocess.run(
+                ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_pem],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["openssl", "ec", "-in", key_pem, "-pubout", "-outform", "DER", "-out", pub_der],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            pub_bytes = open(pub_der, "rb").read()
+            key_id = hashlib.sha256(pub_bytes).hexdigest()
+
+            unsigned = (
+                f"DeskFlow OTA 1\ntarget=esp32-s3\nversion=4.0.2\nsecurity_version=2\n"
+                f"size_bytes={len(s3_bin)}\nsha256={sha}\nkey_id={key_id}\n"
+                f"issued_at={now - 60}\nexpires_at={now + 3600}\n"
+            ).encode("ascii")
+            open(msg_path, "wb").write(unsigned)
+            sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_pem, msg_path])
+            signed_manifest = unsigned + b"signature=" + sig.hex().encode("ascii") + b"\n"
+
+            parsed = ota_variants.parse_and_verify_signed_manifest(
+                signed_manifest,
+                FIRMWARE_VARIANTS["esp32s3-speaker-airplay"],
+                expected_sha256=sha,
+                expected_size_bytes=len(s3_bin),
+                trusted_spki_der=pub_bytes,
+                now_ts=now,
+            )
+            self.assertEqual(parsed["version"], "4.0.2")
+            self.assertEqual(parsed["security_version"], 2)
+
+            # Tampered signature must fail
+            bad_manifest = signed_manifest[:-4] + b"00\n"
+            with self.assertRaises(OtaCompatibilityError) as ctx_bad:
+                ota_variants.parse_and_verify_signed_manifest(
+                    bad_manifest,
+                    FIRMWARE_VARIANTS["esp32s3-speaker-airplay"],
+                    expected_sha256=sha,
+                    expected_size_bytes=len(s3_bin),
+                    trusted_spki_der=pub_bytes,
+                    now_ts=now,
+                )
+            self.assertEqual(ctx_bad.exception.code, "manifest_signature_invalid")
+
+            # Classic target must be rejected for S3
+            with self.assertRaises(OtaCompatibilityError) as ctx_tgt:
+                ota_variants.parse_and_verify_signed_manifest(
+                    signed_manifest,
+                    FIRMWARE_VARIANTS["esp32-classic"],
+                    expected_sha256=sha,
+                    expected_size_bytes=len(s3_bin),
+                    trusted_spki_der=pub_bytes,
+                    now_ts=now,
+                )
+            self.assertEqual(ctx_tgt.exception.code, "manifest_target_mismatch")
+
 
 try:
     from aiohttp.test_utils import AioHTTPTestCase
