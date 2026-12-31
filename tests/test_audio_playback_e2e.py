@@ -172,12 +172,12 @@ class AudioRoutesEndToEndTest(AioHTTPTestCase):
         self.storage = FocusStorage(data_dir=self._tmp.name)
         self.storage.initialize()
         self.auth = FocusAuth(storage=self.storage)
-        code, _ = await self.auth.generate_pairing_code()
-        pair_info = await self.auth.pair_device(
+        code, _ = await self.auth.generate_pairing_code(scopes=["control", "focus", "read"])
+        pair_info = await self.auth.consume_pairing_code(
             code=code,
             device_name="AudioTestClient",
             platform="test",
-            ip="127.0.0.1",
+            client_ip="127.0.0.1",
         )
         self.token = pair_info["device_token"]
         self.headers = {"Authorization": f"Bearer {self.token}"}
