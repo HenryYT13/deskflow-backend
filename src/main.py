@@ -524,6 +524,7 @@ MQTT_SUBSCRIBED_TOPICS = [
     "deskflow/screenshot",
     "deskflow/system/restart",
     "deskflow/serial/log",
+    "deskflow/audio/ack",
 ]
 
 def on_connect(client, userdata, flags, rc, properties=None):
@@ -595,6 +596,10 @@ def _handle_mqtt_message(client, userdata, msg):
             asyncio.run_coroutine_threadsafe(alarm_engine.confirm_awake(bypass_captcha=True), bot.loop)
         elif action == "ota_progress":
             station_control.record_ota_progress(str(data.get("status") or "updating"))
+        elif action == "audio_ack":
+            station_control.on_audio_ack(data)
+    elif topic == "deskflow/audio/ack":
+        station_control.on_audio_ack(data)
     elif topic == "deskflow/screenshot":
         try:
             import base64

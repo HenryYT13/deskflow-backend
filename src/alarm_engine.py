@@ -110,7 +110,7 @@ class AlarmEngine:
             logger.error("[AlarmEngine] MQTT client is NOT connected to broker. Hardware publish dropped!")
             raise AlarmPublishError("MQTT client disconnected from broker", rc=mqtt.MQTT_ERR_NO_CONN)
 
-        payload_str = json.dumps(payload, ensure_ascii=False)
+        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         msg_info = self.mqtt_client.publish("deskflow/alarm", payload_str, qos=1)
 
         if msg_info.rc != mqtt.MQTT_ERR_SUCCESS:
@@ -363,6 +363,7 @@ class AlarmEngine:
                 "action": "stop_alarm",
                 "epoch": target_epoch,
                 "emergency": True,
+                "stop_all_audio": True,
             }
 
             try:
@@ -406,14 +407,36 @@ class AlarmEngine:
             return {"success": True, "pattern": cleaned_pattern, "unit_ms": unit, "freq": frequency}
 
     async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody") -> Dict[str, Any]:
-        """Asks the ESP32 to play a MIDI melody on the buzzer."""
+        """Asks the ESP32 to play a MIDI melody on the buzzer/speaker."""
         async with self._lock:
-            payload: Dict[str, Any] = {"action": "melody_play", "title": title}
+            clean_title = str(title or "Melody").strip()[:64] or "Melody"
+            payload: Dict[str, Any] = {"action": "melody_play", "title": clean_title}
+            sanitized_notes: List[List[int]] = []
             if notes:
-                payload["notes"] = notes
+                for pair in notes[:512]:
+                    if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                        continue
+                    try:
+                        freq = max(0, min(8000, int(pair[0])))
+                        dur = max(20, min(10000, int(pair[1])))
+                        sanitized_notes.append([freq, dur])
+                    except (TypeError, ValueError):
+                        continue
+                if not sanitized_notes:
+                    raise ValueError("melody_notes_empty")
+                payload["notes"] = sanitized_notes
+            payload_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             self._publish_alarm_mqtt(payload)
-            logger.info(f"[AlarmEngine] Melody play dispatched: '{title}' ({len(notes) if notes else 'builtin'} notes)")
-            return {"success": True, "title": title, "note_count": len(notes) if notes else 0}
+            logger.info(
+                f"[AlarmEngine] Melody play dispatched: '{clean_title}' "
+                f"({len(sanitized_notes) if sanitized_notes else 'builtin'} notes, {payload_bytes} B)"
+            )
+            return {
+                "success": True,
+                "title": clean_title,
+                "note_count": len(sanitized_notes),
+                "payload_bytes": payload_bytes,
+            }
 
     async def stop_melody(self) -> Dict[str, Any]:
         """Stops active buzzer melody playback immediately."""

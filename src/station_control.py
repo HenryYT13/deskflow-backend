@@ -327,6 +327,7 @@ class StationControlManager:
         self.current_screen_mode: str = "main"
         self._last_spotify_cover: Optional[Dict[str, Any]] = None
         self._last_cover_push_ts: float = 0.0
+        self._last_audio_ack: Optional[Dict[str, Any]] = None
 
     def _load_settings(self) -> None:
         try:
@@ -490,6 +491,56 @@ class StationControlManager:
                 "uptime": "N/A"
             }
 
+    STATION_ONLINE_TTL_SEC = 45.0
+
+    def is_station_online(self, now: Optional[float] = None) -> bool:
+        """True when the ESP32 station published a fresh heartbeat recently."""
+        ts = time.time() if now is None else float(now)
+        last_seen = float(self.device_status.get("last_seen", 0.0) or 0.0)
+        if last_seen <= 0.0:
+            return False
+        return (ts - last_seen) <= self.STATION_ONLINE_TTL_SEC
+
+    def on_audio_ack(self, data: Dict[str, Any]) -> None:
+        """Records the latest hardware audio acknowledgement from deskflow/audio/ack."""
+        with self._config_lock:
+            self._last_audio_ack = {
+                "command": str(data.get("command") or ""),
+                "ok": bool(data.get("ok", False)),
+                "source": str(data.get("source") or "none"),
+                "detail": str(data.get("detail") or ""),
+                "external_speaker": bool(data.get("external_speaker", False)),
+                "buzzer_enabled": bool(data.get("buzzer_enabled", True)),
+                "audio_muted": bool(data.get("audio_muted", False)),
+                "received_at": time.time(),
+            }
+            if "buzzer_enabled" in data:
+                self.device_status["buzzer_enabled"] = bool(data.get("buzzer_enabled"))
+            if "audio_muted" in data:
+                self.device_status["audio_muted"] = bool(data.get("audio_muted"))
+            if "active_source" in data:
+                self.device_status["audio_source"] = str(data.get("active_source") or "none")
+
+    def get_audio_status(self) -> Dict[str, Any]:
+        """Returns consolidated station audio state and latest MQTT ack."""
+        with self._config_lock:
+            online = self.is_station_online()
+            return {
+                "success": True,
+                "station_online": online,
+                "buzzer_enabled": bool(
+                    self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
+                ),
+                "audio_muted": bool(self.device_status.get("audio_muted", False)),
+                "external_speaker": bool(self.device_status.get("external_speaker", False)),
+                "airplay": bool(self.device_status.get("airplay", False)),
+                "audio_source": str(self.device_status.get("audio_source") or "none"),
+                "melody_playing": bool(self.device_status.get("melody_playing", False)),
+                "morse_playing": bool(self.device_status.get("morse_playing", False)),
+                "alarm_active": bool(self.device_status.get("alarm_active", False)),
+                "last_audio_ack": dict(self._last_audio_ack) if self._last_audio_ack else None,
+            }
+
     def get_status(self) -> Dict[str, Any]:
         srv = self.get_server_metrics()
         now = time.time()
@@ -545,11 +596,34 @@ class StationControlManager:
         comp_ram = max(0.0, min(100.0, comp_ram))
         comp_bat = max(0, min(100, comp_bat))
 
+        station_online = self.is_station_online(now)
+        station_last_seen = float(self.device_status.get("last_seen", 0.0) or 0.0)
+        real_bat_pct = int(self.device_status.get("battery_pct", 100))
+        display_bat_pct = int(self.device_status.get("display_battery_pct", real_bat_pct))
+        buzzer_on = bool(self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True)))
+
         return {
+            "esp_connected": station_online,
             "station": {
-                "battery_pct": int(self.device_status.get("battery_pct", 100)),
+                "online": station_online,
+                "connected": station_online,
+                "last_seen": station_last_seen,
+                "battery_pct": real_bat_pct,
+                "display_battery_pct": display_bat_pct,
+                "virtual_battery": bool(self.device_status.get("virtual_battery", False)),
                 "voltage": float(self.device_status.get("voltage", 4.12)),
                 "wifi_rssi": int(self.device_status.get("wifi_rssi", -55)),
+                "fw_version": self.device_status.get("fw_version") or "2.0.3",
+                "fw_variant": self.device_status.get("fw_variant"),
+                "external_speaker": bool(self.device_status.get("external_speaker", False)),
+                "airplay": bool(self.device_status.get("airplay", False)),
+                "buzzer_enabled": buzzer_on,
+                "audio_muted": bool(self.device_status.get("audio_muted", False)),
+                "audio_source": str(self.device_status.get("audio_source") or "none"),
+                "melody_playing": bool(self.device_status.get("melody_playing", False)),
+                "morse_playing": bool(self.device_status.get("morse_playing", False)),
+                "alarm_active": bool(self.device_status.get("alarm_active", False)),
+                "last_audio_ack": dict(self._last_audio_ack) if self._last_audio_ack else None,
                 "current_view": self.device_status.get("active_view") or self.current_screen_mode,
                 "language": self.clock_config.get("language", "vi"),
                 "weather": self.device_status.get("weather", "N/A"),
@@ -728,10 +802,21 @@ class StationControlManager:
         with self._config_lock:
             snap: Dict[str, Any] = {
                 "battery_pct": int(self.device_status.get("battery_pct", 0) or 0),
+                "display_battery_pct": int(
+                    self.device_status.get("display_battery_pct", self.device_status.get("battery_pct", 0)) or 0
+                ),
+                "virtual_battery": bool(self.device_status.get("virtual_battery", False)),
                 "voltage": float(self.device_status.get("voltage", 0.0) or 0.0),
                 "wifi_rssi": int(self.device_status.get("wifi_rssi", 0) or 0),
                 "fw_version": self.device_status.get("fw_version") or "2.0.3",
                 "current_view": self.device_status.get("active_view") or self.current_screen_mode,
+                "station_online": self.is_station_online(),
+                "last_seen": float(self.device_status.get("last_seen", 0.0) or 0.0),
+                "buzzer_enabled": bool(
+                    self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
+                ),
+                "audio_muted": bool(self.device_status.get("audio_muted", False)),
+                "audio_source": str(self.device_status.get("audio_source") or "none"),
             }
             for hw_key in (
                 "mcu",
@@ -1623,22 +1708,35 @@ class StationControlManager:
             "remaining": f"{mins_left}m {secs_left}s"
         }
 
+    def _audio_dispatch_context(self) -> Dict[str, Any]:
+        return {
+            "station_online": self.is_station_online(),
+            "buzzer_enabled": bool(
+                self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
+            ),
+            "audio_muted": bool(self.device_status.get("audio_muted", False)),
+        }
+
     async def trigger_buzz(self, duration_ms: int = 250) -> Dict[str, Any]:
         dur = max(50, min(5000, duration_ms))
         await alarm_engine.trigger_buzz(duration=dur)
-        return {"success": True, "duration_ms": dur}
+        return {"success": True, "duration_ms": dur, **self._audio_dispatch_context()}
 
     async def play_morse(self, pattern: str, unit_ms: int = 60, freq: int = 1000) -> Dict[str, Any]:
-        return await alarm_engine.play_morse(pattern=pattern, unit_ms=unit_ms, freq=freq)
+        res = await alarm_engine.play_morse(pattern=pattern, unit_ms=unit_ms, freq=freq)
+        return {**res, **self._audio_dispatch_context()}
 
     async def stop_morse(self) -> Dict[str, Any]:
-        return await alarm_engine.stop_morse()
+        res = await alarm_engine.stop_morse()
+        return {**res, **self._audio_dispatch_context()}
 
     async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody") -> Dict[str, Any]:
-        return await alarm_engine.play_melody(notes=notes, title=title)
+        res = await alarm_engine.play_melody(notes=notes, title=title)
+        return {**res, **self._audio_dispatch_context()}
 
     async def stop_melody(self) -> Dict[str, Any]:
-        return await alarm_engine.stop_melody()
+        res = await alarm_engine.stop_melody()
+        return {**res, **self._audio_dispatch_context()}
 
     def get_selected_display_device(self) -> Dict[str, Any]:
         with self._config_lock:
@@ -2068,7 +2166,7 @@ class StationControlManager:
         return {
             **self._ota_status,
             "station_fw_version": snap.get("fw_version", "2.0.3"),
-            "station_online": bool(snap.get("wifi_rssi")),
+            "station_online": bool(snap.get("station_online", False)),
             "detected_hardware": detected_hw,
             "cached_binary_compatible": cached_compatible,
             "compatibility_error": compatibility_error,

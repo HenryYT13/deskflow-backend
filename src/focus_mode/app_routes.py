@@ -238,10 +238,18 @@ class AppApiHandler:
         await self._authenticate(request, required_scope="control")
         try:
             res = await alarm_engine.emergency_stop()
+            res["station_online"] = station_control.is_station_online()
             return web.json_response(res)
         except AlarmPublishError as ape:
             logger.error(f"[AppAPI] Emergency stop MQTT publish error: {ape}")
             return error_response("mqtt_publish_failed", status=503)
+
+    async def handle_audio_status(self, request: web.Request) -> web.Response:
+        try:
+            await self._authenticate(request, required_scope="control")
+        except Exception:
+            pass
+        return web.json_response(station_control.get_audio_status())
 
     async def handle_timetable_today(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
@@ -1821,9 +1829,9 @@ class AppApiHandler:
     def _build_public_status(self) -> Dict[str, Any]:
         snap = station_control.get_station_snapshot()
         return {
-            "online": bool(snap.get("wifi_rssi") is not None and snap.get("station_online", True)),
+            "online": bool(snap.get("station_online", False)),
             "version": "2.2.0",
-            "mode": snap.get("current_screen_mode", "main"),
+            "mode": snap.get("current_view") or snap.get("current_screen_mode", "main"),
             "weather": snap.get("weather", "N/A"),
             "spotify_track": snap.get("spotify_track", "Idle"),
             "spotify_artist": snap.get("spotify_artist", ""),
@@ -2277,6 +2285,7 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     app.router.add_get("/api/app/control/alarm/active", handler.handle_alarm_active)
     app.router.add_post("/api/app/control/alarm/solve", handler.handle_alarm_solve)
     app.router.add_post("/api/app/control/alarm/cancel", handler.handle_alarm_cancel)
+    app.router.add_get("/api/app/control/audio/status", handler.handle_audio_status)
     app.router.add_post("/api/app/control/alarm/emergency-stop", handler.handle_alarm_emergency_stop)
     app.router.add_post("/api/app/control/alarm/confirm-awake", handler.handle_alarm_confirm_awake)
     app.router.add_post("/api/app/control/alarm/buzz", handler.handle_alarm_buzz)
