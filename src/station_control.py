@@ -845,6 +845,7 @@ class StationControlManager:
             "main", "stats", "tkb", "weather", "lyrics", "clock",
             "notes", "countdown", "focus", "calendar", "game",
             "matrix", "vinyl", "github", "formulas",
+            "analog", "lunar", "stopwatch", "donate",
         )
         if view_clean not in valid_views:
             raise ValueError(f"Invalid view '{view}'. Must be one of {valid_views}.")
@@ -908,12 +909,48 @@ class StationControlManager:
         elif view_clean == "calendar":
             self.sync_calendar_to_station()
             self.mqtt_publish("deskflow/display", json.dumps({"action": "switch_view", "view": "calendar"}))
-        elif view_clean in ("game", "matrix", "vinyl", "github", "formulas"):
+        elif view_clean in ("game", "matrix", "vinyl", "github", "formulas", "analog", "lunar", "stopwatch", "donate"):
             self.mqtt_publish("deskflow/display", json.dumps({"action": "switch_view", "view": view_clean}))
             if view_clean == "vinyl":
                 self.republish_cached_spotify_cover(force=True)
 
         return {"success": True, "view": self.current_screen_mode}
+
+    def publish_donation_update(
+        self,
+        stats: Dict[str, Any],
+        confirmed_amount_vnd: Optional[int] = None,
+        config_payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Broadcast verified donation stats, public ESP32 QR config, and anonymous confirmation."""
+        if not self._mqtt_client:
+            return
+        stats_msg = {
+            "completed_count": int(stats.get("completed_count") or 0),
+            "completed_amount_vnd": int(stats.get("completed_amount_vnd") or 0),
+        }
+        self.mqtt_publish("deskflow/donation/stats", json.dumps(stats_msg, separators=(",", ":")), qos=1, retain=True)
+        if config_payload is not None:
+            self.mqtt_publish(
+                "deskflow/donation/config",
+                json.dumps(config_payload, ensure_ascii=False, separators=(",", ":")),
+                qos=1,
+                retain=True,
+            )
+        if confirmed_amount_vnd is not None and int(confirmed_amount_vnd) > 0:
+            # Privacy-preserving confirmation: never emit donor name, message, or bank details.
+            confirmed_msg = {
+                "amount_vnd": int(confirmed_amount_vnd),
+                "completed_count": stats_msg["completed_count"],
+                "completed_amount_vnd": stats_msg["completed_amount_vnd"],
+                "timestamp": int(time.time()),
+            }
+            self.mqtt_publish(
+                "deskflow/donation/confirmed",
+                json.dumps(confirmed_msg, separators=(",", ":")),
+                qos=1,
+                retain=False,
+            )
 
     def close_tkb(self) -> Dict[str, Any]:
         return self.switch_view("main")

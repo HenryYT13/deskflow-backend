@@ -25,7 +25,8 @@ as unmatched. The verification webhook returns `{"success": false}` for those ev
 | `GET` | `/api/donations/{id}/payment-qr` | none | Backend proxy for the provider QR image. |
 | `POST` | `/api/donations/history` | none | Fetch public records for up to 50 caller-held donation IDs. |
 | `GET` | `/api/donations/statistics` | none | Fetch verified aggregate totals. |
-| `POST` | `/api/webhooks/sepay/donations` | SePay HMAC | Apply an incoming provider event idempotently. |
+| `GET` | `/api/donations/esp32-config` | none | Fetch public ESP32 VietQR bitmap (`qr_size`, `qr_bits`), bank, transfer reference, and confirmed totals (no secrets). |
+| `POST` | `/api/webhooks/sepay/donations` | SePay Apikey or HMAC | Apply an incoming provider event idempotently and broadcast MQTT stats/confirmation on new completion. |
 
 Donation identifiers are high-entropy receipts. Public responses intentionally omit
 donor names and messages. The webhook raw event is retained only in the backend's

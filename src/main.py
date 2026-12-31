@@ -521,6 +521,7 @@ MQTT_SUBSCRIBED_TOPICS = [
     "deskflow/hardware_settings_ack",
     "deskflow/hardware_settings_request",
     "deskflow/pair_request",
+    "deskflow/donation/request",
     "deskflow/screenshot",
     "deskflow/system/restart",
     "deskflow/serial/log",
@@ -533,6 +534,11 @@ def on_connect(client, userdata, flags, rc, properties=None):
         for topic in MQTT_SUBSCRIBED_TOPICS:
             client.subscribe(topic)
         station_control.record_mqtt_connect(MQTT_SUBSCRIBED_TOPICS)
+        try:
+            if getattr(bot, "loop", None) and bot.loop.is_running():
+                asyncio.run_coroutine_threadsafe(handle_esp32_donation_sync(), bot.loop)
+        except Exception as exc:
+            logger.debug(f"[Donation] Deferred MQTT donation sync on connect: {exc}")
     else:
         logger.error(f"[MQTT Error] Lỗi kết nối Broker: rc={rc}")
         station_control.record_mqtt_disconnect(rc)
@@ -652,6 +658,28 @@ def _handle_mqtt_message(client, userdata, msg):
         station_control.on_hardware_settings_request(data)
     elif topic == "deskflow/pair_request":
         asyncio.run_coroutine_threadsafe(handle_esp32_pair_request(), bot.loop)
+    elif topic == "deskflow/donation/request":
+        asyncio.run_coroutine_threadsafe(handle_esp32_donation_sync(), bot.loop)
+
+
+async def handle_esp32_donation_sync():
+    """Publish public ESP32 VietQR configuration and verified donation stats over MQTT."""
+    try:
+        from donations import DonationStore, build_esp32_donation_config
+
+        store = DonationStore()
+        stats = await store.statistics()
+        cfg = build_esp32_donation_config(stats)
+        station_control.publish_donation_update(stats=stats, confirmed_amount_vnd=None, config_payload=cfg)
+        logger.info(
+            "[ESP32 Donation] Published config (configured=%s, qr=%sx%s, confirmed=%s)",
+            cfg.get("configured"),
+            cfg.get("qr_size"),
+            cfg.get("qr_size"),
+            stats.get("completed_count"),
+        )
+    except Exception as e:
+        logger.error(f"[ESP32 Donation] Sync publish failed: {e}")
 
 
 async def handle_esp32_pair_request():

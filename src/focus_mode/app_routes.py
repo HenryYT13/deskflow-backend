@@ -16,7 +16,13 @@ from aiohttp import web
 from typing import Dict, Any, Optional
 
 import config
-from donations import DonationStore, fetch_vietqr_image, verify_sepay_signature
+from donations import (
+    DonationStore,
+    build_esp32_donation_config,
+    fetch_vietqr_image,
+    verify_sepay_signature,
+    verify_sepay_webhook_auth,
+)
 import spotify_service
 import timetable
 from calendar_service import calendar_service, render_oauth_result_html
@@ -158,15 +164,16 @@ class AppApiHandler:
     async def handle_donation_statistics(self, request: web.Request) -> web.Response:
         return web.json_response({"success": True, "statistics": await self.donations.statistics()})
 
+    async def handle_donation_esp32_config(self, request: web.Request) -> web.Response:
+        stats = await self.donations.statistics()
+        cfg = build_esp32_donation_config(stats)
+        return web.json_response({"success": True, **cfg}, headers={"Cache-Control": "no-store"})
+
     async def handle_donation_sepay_webhook(self, request: web.Request) -> web.Response:
         raw_body = await request.read()
         secret = os.getenv("SEPAY_DONATION_WEBHOOK_SECRET")
-        if not verify_sepay_signature(
-            raw_body,
-            request.headers.get("X-SePay-Signature"),
-            request.headers.get("X-SePay-Timestamp"),
-            secret,
-        ):
+        api_key = os.getenv("SEPAY_DONATION_WEBHOOK_API_KEY")
+        if not verify_sepay_webhook_auth(raw_body, request.headers, secret, api_key):
             return web.json_response({"success": False, "message": "Unauthorized"}, status=401)
         try:
             event = json.loads(raw_body)
@@ -174,8 +181,19 @@ class AppApiHandler:
             return web.json_response({"success": False, "message": "Invalid payload"}, status=400)
         if not isinstance(event, dict):
             return web.json_response({"success": False, "message": "Invalid payload"}, status=400)
-        success = await self.donations.process_sepay_event(event)
-        return web.json_response({"success": success})
+        verdict = await self.donations.process_sepay_event_detailed(event)
+        if verdict.get("newly_confirmed"):
+            try:
+                stats = await self.donations.statistics()
+                cfg = build_esp32_donation_config(stats)
+                station_control.publish_donation_update(
+                    stats=stats,
+                    confirmed_amount_vnd=verdict.get("amount_vnd"),
+                    config_payload=cfg,
+                )
+            except Exception as exc:
+                logger.warning(f"[Donation] Failed to broadcast confirmed donation over MQTT: {exc}")
+        return web.json_response({"success": bool(verdict.get("success"))})
 
     # --- Control / Alarm ---
     async def handle_alarm_active(self, request: web.Request) -> web.Response:
@@ -2270,6 +2288,7 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     # HMAC before parsing the body and never exposes a provider secret to clients.
     app.router.add_post("/api/donations", handler.handle_donation_create)
     app.router.add_get("/api/donations/statistics", handler.handle_donation_statistics)
+    app.router.add_get("/api/donations/esp32-config", handler.handle_donation_esp32_config)
     app.router.add_post("/api/donations/history", handler.handle_donation_history)
     app.router.add_get("/api/donations/{donation_id}/payment-qr", handler.handle_donation_qr)
     app.router.add_get("/api/donations/{donation_id}", handler.handle_donation_get)
