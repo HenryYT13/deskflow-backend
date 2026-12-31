@@ -8,6 +8,7 @@ import tempfile
 import time
 import os
 import unittest
+from unittest.mock import patch
 
 from donations import COMPLETED, DonationStore, verify_sepay_signature
 
@@ -16,6 +17,51 @@ class DonationStoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.store = DonationStore(f"{self.tempdir.name}/donations.json")
+
+    async def test_free_amount_and_distinct_codes_for_equal_transfers(self) -> None:
+        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "test-account", "SEPAY_DONATION_BANK": "VCB"}):
+            for transaction_id, amount in enumerate((1_000, 20_000, 500_000, 20_000), 100):
+                donation = await self.store.create(None, None, None, True)
+                self.assertIsNone(donation.public()["amount_vnd"])
+                self.assertNotIn("amount=", donation.vietqr_provider_url())
+                event = {"id": transaction_id, "code": donation.payment_code, "transferAmount": amount,
+                         "transferType": "in", "accountNumber": "test-account"}
+                other = DonationStore(str(self.store.path))
+                results = await asyncio.gather(*(
+                    asyncio.to_thread(asyncio.run, store.process_sepay_event(event))
+                    for store in (self.store, other)
+                ))
+                self.assertEqual(results, [True, True])
+                self.assertFalse(await other.process_sepay_event({**event, "id": transaction_id + 100}))
+                saved = await DonationStore(str(self.store.path)).get(donation.id)
+                self.assertEqual((saved.status, saved.amount_vnd, saved.provider_transaction_id),
+                                 (COMPLETED, amount, transaction_id))
+            self.assertEqual(await self.store.statistics(), {"completed_count": 4, "completed_amount_vnd": 541_000})
+
+    async def test_unmatched_events_record_reason_and_repeat_verdict(self) -> None:
+        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "test-account"}):
+            donation = await self.store.create(None, None, None, True)
+            event = {"code": donation.payment_code, "transferAmount": 50_000,
+                     "transferType": "in", "accountNumber": "test-account"}
+            cases = [
+                ({"transferType": "out"}, "not_incoming"),
+                ({"accountNumber": "other"}, "wrong_account"),
+                ({"transferAmount": True}, "invalid_amount"),
+                ({"transferAmount": 0}, "invalid_amount"),
+                ({"transferAmount": 1.5}, "invalid_amount"),
+                ({"code": None, "content": donation.payment_code}, "missing_code"),
+                ({"code": "DFDUNKNOWN"}, "unknown_code"),
+            ]
+            for event_id, (changes, reason) in enumerate(cases, 1):
+                self.assertFalse(await self.store.process_sepay_event({**event, **changes, "id": event_id}))
+                self.assertFalse(await self.store.process_sepay_event({**event, "id": event_id}))
+                self.assertEqual(self.store._state["events"][str(event_id)]["reason"], reason)
+            with patch("donations.time.time", return_value=donation.expires_at):
+                self.assertFalse(await self.store.process_sepay_event({**event, "id": 20}))
+                self.assertEqual((await self.store.get(donation.id)).status, "expired")
+                self.assertFalse(await self.store.process_sepay_event({**event, "id": 21}))
+            self.assertEqual(self.store._state["events"]["20"]["reason"], "expired_session")
+            self.assertEqual(self.store._state["events"]["21"]["reason"], "expired_session")
 
     async def asyncTearDown(self) -> None:
         self.tempdir.cleanup()
@@ -97,3 +143,5 @@ class DonationStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(verify_sepay_signature(raw, signature, timestamp, secret))
         self.assertFalse(verify_sepay_signature(raw, signature, timestamp, ""))
         self.assertFalse(verify_sepay_signature(raw, signature, "0", secret))
+        self.assertFalse(verify_sepay_signature(raw + b" ", signature, timestamp, secret))
+        self.assertFalse(verify_sepay_signature(raw, "sha256=❌", timestamp, secret))

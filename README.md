@@ -139,10 +139,12 @@ Tất cả lệnh điều khiển Focus Mode đã được gom về nhóm lệnh
 
 ### Donations (SePay bank-transfer verification)
 
-- `POST /api/donations` — creates a pending donation using an integer `amount_vnd`, optional `donor_name`/`message`, and `anonymous`.
+- `POST /api/donations` accepts `{}` to create a free-amount donation with a QR that leaves the amount open. Existing fixed-amount clients remain compatible.
 - `GET /api/donations/{id}` — returns server-authoritative status and, while pending, server-generated transfer instructions.
 - `POST /api/donations/history` — accepts a caller-held list of donation IDs and returns only their public status records.
 - `GET /api/donations/statistics` — returns aggregate verified-donation totals.
-- `POST /api/webhooks/sepay/donations` — SePay HMAC webhook. It reads the raw body, verifies `X-SePay-Signature` and `X-SePay-Timestamp`, and accepts an exact incoming VND amount exactly once per provider transaction ID.
+- `POST /api/webhooks/sepay/donations` verifies SePay HMAC and persists the actual incoming amount once per provider transaction ID.
+
+See [Donation API](docs/DONATION_API.md) for configuration, testing, and rollout.
 
 Set `SEPAY_DONATION_WEBHOOK_SECRET`, `SEPAY_DONATION_ACCOUNT`, and `SEPAY_DONATION_BANK` from the deployment environment; never put them in source control. Use SePay Test mode and a simulated transaction before registering a live webhook. A payment is displayed as complete only after this backend processes a valid webhook.
