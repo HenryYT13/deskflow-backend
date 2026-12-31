@@ -26,6 +26,17 @@ from donations import (
 
 class DonationStoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "SEPAY_DONATION_ACCOUNT": "",
+                "SEPAY_DONATION_BANK": "",
+                "SEPAY_DONATION_MEMO_PREFIX": "",
+                "SEPAY_DONATION_STATION_CODE": "",
+            },
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.store = DonationStore(f"{self.tempdir.name}/donations.json")
 
