@@ -343,6 +343,7 @@ class TestSpotifyAndMqttHttpRoutes(AioHTTPTestCase):
         mbody = await mresp.json()
         self.assertTrue(mbody["success"])
         self.assertTrue(mbody["mqtt"]["connected"])
+        self.assertIn("public_tls", mbody["mqtt"])
         self.assertIn("deskflow/button_action", mbody["mqtt"]["subscribed_topics"])
 
 

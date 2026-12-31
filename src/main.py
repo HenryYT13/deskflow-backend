@@ -431,8 +431,16 @@ async def handle_pogo_action(action: str, payload_data: Optional[dict] = None):
                 res = await asyncio.to_thread(spotify_service.transfer_playback_device, device_id or "", force_play)
                 cmd_name = "transfer"
 
-            await asyncio.sleep(0.2)
+            expected_playing = res.get("is_playing") if isinstance(res, dict) else None
+            await asyncio.sleep(0.25)
             updated = await asyncio.to_thread(spotify_service.get_current_playing, True)
+            if (
+                expected_playing is not None
+                and isinstance(updated, dict)
+                and updated.get("is_playing") != expected_playing
+            ):
+                await asyncio.sleep(0.35)
+                updated = await asyncio.to_thread(spotify_service.get_current_playing, True)
             if isinstance(updated, dict):
                 station_control.publish_spotify_update(updated, qos=0)
             station_control.publish_spotify_ack({
@@ -686,7 +694,13 @@ mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
 if config.MQTT_USERNAME:
     mqtt_client.username_pw_set(config.MQTT_USERNAME, config.MQTT_PASSWORD or None)
 if config.MQTT_TLS:
-    mqtt_client.tls_set()
+    import ssl as _ssl
+    mqtt_client.tls_set(
+        ca_certs=getattr(config, "MQTT_CA_CERT", "") or None,
+        cert_reqs=_ssl.CERT_REQUIRED,
+        tls_version=_ssl.PROTOCOL_TLS_CLIENT,
+    )
+    mqtt_client.tls_insecure_set(False)
 try:
     mqtt_client.connect_async(config.MQTT_BROKER, config.MQTT_PORT, 60)
     mqtt_client.loop_start()

@@ -227,6 +227,7 @@ class StationControlManager:
             "port": getattr(config, "MQTT_PORT", 1883),
             "public_host": getattr(config, "MQTT_PUBLIC_HOST", "") or None,
             "public_port": getattr(config, "MQTT_PUBLIC_PORT", getattr(config, "MQTT_PORT", 1883)),
+            "public_tls": bool(getattr(config, "MQTT_PUBLIC_TLS", getattr(config, "MQTT_PUBLIC_PORT", 1883) == 8883)),
             "tls": bool(getattr(config, "MQTT_TLS", False)),
             "auth_enabled": bool(getattr(config, "MQTT_USERNAME", "")),
             "connect_count": 0,

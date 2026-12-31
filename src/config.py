@@ -20,8 +20,13 @@ MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
 MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 MQTT_TLS = os.getenv("MQTT_TLS", "0").strip().lower() in ("1", "true", "yes")
+MQTT_CA_CERT = os.getenv("MQTT_CA_CERT", "").strip()
 MQTT_PUBLIC_HOST = os.getenv("MQTT_PUBLIC_HOST", "").strip()
 MQTT_PUBLIC_PORT = int(os.getenv("MQTT_PUBLIC_PORT", str(MQTT_PORT)))
+MQTT_PUBLIC_TLS = os.getenv(
+    "MQTT_PUBLIC_TLS",
+    "1" if MQTT_PUBLIC_PORT == 8883 else "0",
+).strip().lower() in ("1", "true", "yes")
 POCKETBASE_URL = os.getenv("POCKETBASE_URL", "http://127.0.0.1:8090")
 
 # ================= MQTT TOPICS =================
