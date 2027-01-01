@@ -522,6 +522,7 @@ MQTT_SUBSCRIBED_TOPICS = [
     "deskflow/hardware_settings_request",
     "deskflow/pair_request",
     "deskflow/donation/request",
+    "deskflow/station/+/donation/request",
     "deskflow/screenshot",
     "deskflow/system/restart",
     "deskflow/serial/log",
@@ -658,26 +659,63 @@ def _handle_mqtt_message(client, userdata, msg):
         station_control.on_hardware_settings_request(data)
     elif topic == "deskflow/pair_request":
         asyncio.run_coroutine_threadsafe(handle_esp32_pair_request(), bot.loop)
-    elif topic == "deskflow/donation/request":
-        asyncio.run_coroutine_threadsafe(handle_esp32_donation_sync(), bot.loop)
+    elif topic == "deskflow/donation/request" or (
+        topic.startswith("deskflow/station/") and topic.endswith("/donation/request")
+    ):
+        station_id = ""
+        if topic.startswith("deskflow/station/"):
+            parts = topic.split("/")
+            if len(parts) == 4:
+                station_id = parts[2]
+        if not station_id and isinstance(data, dict):
+            station_id = str(data.get("station_id") or "").strip()
+        refresh = bool(data.get("action") == "refresh_session" or data.get("refresh")) if isinstance(data, dict) else False
+        last_conf_id = str(data.get("last_confirmation_id") or "").strip() or None if isinstance(data, dict) else None
+        asyncio.run_coroutine_threadsafe(
+            handle_esp32_donation_sync(station_id=station_id, refresh=refresh, last_confirmation_id=last_conf_id),
+            bot.loop,
+        )
 
 
-async def handle_esp32_donation_sync():
-    """Publish public ESP32 VietQR configuration and verified donation stats over MQTT."""
+async def handle_esp32_donation_sync(
+    station_id: str = "",
+    refresh: bool = False,
+    last_confirmation_id: str | None = None,
+):
+    """Publish global aggregate donation stats and station-scoped unique VietQR session over MQTT."""
     try:
-        from donations import DonationStore, build_esp32_donation_config
+        from donations import DonationStore
 
         store = DonationStore()
         stats = await store.statistics()
-        cfg = build_esp32_donation_config(stats)
-        station_control.publish_donation_update(stats=stats, confirmed_amount_vnd=None, config_payload=cfg)
-        logger.info(
-            "[ESP32 Donation] Published config (configured=%s, qr=%sx%s, confirmed=%s)",
-            cfg.get("configured"),
-            cfg.get("qr_size"),
-            cfg.get("qr_size"),
-            stats.get("completed_count"),
-        )
+        station_control.publish_donation_stats(stats)
+        clean_station = "".join(c for c in station_id.lower() if c.isalnum() or c in ("_", "-"))[:64]
+        if clean_station:
+            donation = await store.ensure_esp32_session(clean_station, refresh=refresh)
+            session_payload = donation.esp32_payload(stats)
+            station_control.publish_station_donation_session(clean_station, session_payload)
+            # Replay any missed verified confirmations for this station after reconnect
+            if last_confirmation_id is not None:
+                missed = await store.list_confirmations_for_owner(
+                    origin_client_id=f"esp32:{clean_station}",
+                    after_confirmation_id=last_confirmation_id or None,
+                )
+                for item in missed[-5:]:
+                    station_control.publish_station_donation_confirmed(
+                        station_id=clean_station,
+                        confirmation_id=item["id"],
+                        amount_vnd=int(item["amount_vnd"]),
+                        stats=stats,
+                        session_payload=None,
+                    )
+            logger.info(
+                "[ESP32 Donation] Synced station=%s code=%s qr=%sx%s refresh=%s",
+                clean_station,
+                donation.payment_code,
+                session_payload.get("qr_size"),
+                session_payload.get("qr_size"),
+                refresh,
+            )
     except Exception as e:
         logger.error(f"[ESP32 Donation] Sync publish failed: {e}")
 

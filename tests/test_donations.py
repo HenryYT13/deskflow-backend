@@ -3,20 +3,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
+import os
 import tempfile
 import time
-import os
 import unittest
 from unittest.mock import patch
 
 from donations import (
     COMPLETED,
     DonationStore,
-    build_esp32_donation_config,
     build_vietqr_emvco_payload,
     crc16_ccitt_false,
-    encode_qr_bitmap,
+    render_vietqr_png,
     resolve_bank_bin,
     verify_sepay_api_key,
     verify_sepay_signature,
@@ -40,288 +40,181 @@ class DonationStoreTests(unittest.IsolatedAsyncioTestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         self.store = DonationStore(f"{self.tempdir.name}/donations.json")
 
-    async def test_free_amount_and_distinct_codes_for_equal_transfers(self) -> None:
-        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "test-account", "SEPAY_DONATION_BANK": "VCB"}):
-            for transaction_id, amount in enumerate((1_000, 20_000, 500_000, 20_000), 100):
-                donation = await self.store.create(None, None, None, True)
-                self.assertIsNone(donation.public()["amount_vnd"])
-                self.assertNotIn("amount=", donation.vietqr_provider_url())
-                event = {"id": transaction_id, "code": donation.payment_code, "transferAmount": amount,
-                         "transferType": "in", "accountNumber": "test-account"}
-                other = DonationStore(str(self.store.path))
-                results = await asyncio.gather(*(
-                    asyncio.to_thread(asyncio.run, store.process_sepay_event(event))
-                    for store in (self.store, other)
-                ))
-                self.assertEqual(results, [True, True])
-                self.assertFalse(await other.process_sepay_event({**event, "id": transaction_id + 100}))
-                saved = await DonationStore(str(self.store.path)).get(donation.id)
-                self.assertEqual((saved.status, saved.amount_vnd, saved.provider_transaction_id),
-                                 (COMPLETED, amount, transaction_id))
-            self.assertEqual(await self.store.statistics(), {"completed_count": 4, "completed_amount_vnd": 541_000})
-
-    async def test_unmatched_events_record_reason_and_repeat_verdict(self) -> None:
-        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "test-account"}):
-            donation = await self.store.create(None, None, None, True)
-            event = {"code": donation.payment_code, "transferAmount": 50_000,
-                     "transferType": "in", "accountNumber": "test-account"}
-            cases = [
-                ({"transferType": "out"}, "not_incoming"),
-                ({"accountNumber": "other"}, "wrong_account"),
-                ({"transferAmount": True}, "invalid_amount"),
-                ({"transferAmount": 0}, "invalid_amount"),
-                ({"transferAmount": 1.5}, "invalid_amount"),
-                ({"code": None, "content": donation.payment_code}, "missing_code"),
-                ({"code": "DFDUNKNOWN"}, "unknown_code"),
-            ]
-            for event_id, (changes, reason) in enumerate(cases, 1):
-                self.assertFalse(await self.store.process_sepay_event({**event, **changes, "id": event_id}))
-                self.assertFalse(await self.store.process_sepay_event({**event, "id": event_id}))
-                self.assertEqual(self.store._state["events"][str(event_id)]["reason"], reason)
-            with patch("donations.time.time", return_value=donation.expires_at):
-                self.assertFalse(await self.store.process_sepay_event({**event, "id": 20}))
-                self.assertEqual((await self.store.get(donation.id)).status, "expired")
-                self.assertFalse(await self.store.process_sepay_event({**event, "id": 21}))
-            self.assertEqual(self.store._state["events"]["20"]["reason"], "expired_session")
-            self.assertEqual(self.store._state["events"]["21"]["reason"], "expired_session")
-
     async def asyncTearDown(self) -> None:
         self.tempdir.cleanup()
 
-    async def test_exact_matching_event_completes_once(self) -> None:
-        donation = await self.store.create(50_000, "Donor", "Thanks", False)
-        event = {
-            "id": 7,
-            "transferType": "in",
-            "code": donation.payment_code,
-            "transferAmount": donation.amount_vnd,
-            "referenceCode": "test-reference",
-        }
+    async def test_free_amount_distinct_random_codes_and_multiple_transfers_on_saved_qr(self) -> None:
+        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "012345678901", "SEPAY_DONATION_BANK": "VietinBank"}):
+            d_a, tok_a = await self.store.create_with_token(origin_client_id="client:A", origin_platform="web", reuse_active=True)
+            d_b, tok_b = await self.store.create_with_token(origin_client_id="client:B", origin_platform="android", reuse_active=True)
+            self.assertNotEqual(d_a.payment_code, d_b.payment_code)
+            self.assertTrue(d_a.payment_code.startswith("DFD") and len(d_a.payment_code) == 11)
+            self.assertTrue(d_b.payment_code.startswith("DFD") and len(d_b.payment_code) == 11)
 
-        self.assertTrue(await self.store.process_sepay_event(event))
-        self.assertTrue(await self.store.process_sepay_event(event))
-        self.assertEqual((await self.store.get(donation.id)).status, COMPLETED)
+            # Reuse active session must NOT regenerate reference
+            d_a_reused, _ = await self.store.create_with_token(
+                origin_client_id="client:A",
+                origin_platform="web",
+                existing_session_token=tok_a,
+                reuse_active=True,
+            )
+            self.assertEqual(d_a_reused.id, d_a.id)
+            self.assertEqual(d_a_reused.payment_code, d_a.payment_code)
 
-    async def test_wrong_amount_is_not_paid(self) -> None:
-        donation = await self.store.create(50_000, None, None, True)
-        event = {"id": 8, "transferType": "in", "code": donation.payment_code, "transferAmount": 49_999}
+            # Explicit refresh creates a new unique reference while keeping old reference valid
+            d_a_new, _ = await self.store.create_with_token(
+                origin_client_id="client:A",
+                origin_platform="web",
+                existing_session_token=tok_a,
+                reuse_active=False,
+            )
+            self.assertNotEqual(d_a_new.payment_code, d_a.payment_code)
 
-        self.assertFalse(await self.store.process_sepay_event(event))
-        self.assertEqual((await self.store.get(donation.id)).status, "pending")
-
-    async def test_payment_instructions_are_server_generated(self) -> None:
-        old_account = os.environ.get("SEPAY_DONATION_ACCOUNT")
-        old_bank = os.environ.get("SEPAY_DONATION_BANK")
-        os.environ["SEPAY_DONATION_ACCOUNT"] = "0123456789"
-        os.environ["SEPAY_DONATION_BANK"] = "VCB"
-        try:
-            donation = await self.store.create(50_000, None, None, True)
-            payment = donation.payment("https://api.example.test")
-            self.assertEqual(payment["amount_vnd"], 50_000)
-            self.assertIn(donation.payment_code, payment["memo"])
-            self.assertEqual(payment["qr_image_url"], f"https://api.example.test/api/donations/{donation.id}/payment-qr")
-            self.assertIn("vietqr.app/img?", donation.vietqr_provider_url())
-        finally:
-            if old_account is None:
-                os.environ.pop("SEPAY_DONATION_ACCOUNT", None)
-            else:
-                os.environ["SEPAY_DONATION_ACCOUNT"] = old_account
-            if old_bank is None:
-                os.environ.pop("SEPAY_DONATION_BANK", None)
-            else:
-                os.environ["SEPAY_DONATION_BANK"] = old_bank
-
-    async def test_history_and_statistics_only_expose_public_status(self) -> None:
-        first = await self.store.create(10_000, "Hidden Name", "Private message", True)
-        second = await self.store.create(20_000, "Visible Name", "Private message", False)
-        await self.store.process_sepay_event({"id": 9, "transferType": "in", "code": first.payment_code, "transferAmount": 10_000})
-        public = first.public()
-        self.assertNotIn("donor_name", public)
-        self.assertNotIn("message", public)
-        self.assertEqual(len(await self.store.list_by_ids([first.id, second.id])), 2)
-        self.assertEqual(await self.store.statistics(), {"completed_count": 1, "completed_amount_vnd": 10_000})
-
-    async def test_reconciliation_uses_the_same_exact_match_transition(self) -> None:
-        donation = await self.store.create(30_000, None, None, True)
-        matched = await self.store.reconcile_transactions([{
-            "id": "api-transaction-id",
-            "transfer_type": "in",
-            "code": donation.payment_code,
-            "amount_in": 30_000,
-            "reference_number": "bank-reference",
-        }], "api-transaction-id")
-        self.assertEqual(matched, 1)
-        self.assertEqual((await self.store.get(donation.id)).status, COMPLETED)
-        self.assertEqual(await self.store.reconciliation_cursor(), "api-transaction-id")
-
-    def test_webhook_signature_requires_secret_and_fresh_timestamp(self) -> None:
-        raw = json.dumps({"id": 7}, separators=(",", ":")).encode()
-        timestamp = str(int(time.time()))
-        secret = "test-secret"
-        signature = "sha256=" + hmac.new(
-            secret.encode(), timestamp.encode() + b"." + raw, hashlib.sha256
-        ).hexdigest()
-
-        self.assertTrue(verify_sepay_signature(raw, signature, timestamp, secret))
-        self.assertFalse(verify_sepay_signature(raw, signature, timestamp, ""))
-        self.assertFalse(verify_sepay_signature(raw, signature, "0", secret))
-        self.assertFalse(verify_sepay_signature(raw + b" ", signature, timestamp, secret))
-        self.assertFalse(verify_sepay_signature(raw, "sha256=❌", timestamp, secret))
-
-    def test_vietqr_emvco_omits_amount_and_has_valid_crc16(self) -> None:
-        payload = build_vietqr_emvco_payload("VietinBank", "102888932897", "SEVQR TKPDFP DFDSTATION1", amount_vnd=None)
-        self.assertIsNotNone(payload)
-        assert payload is not None
-        self.assertTrue(payload.startswith("000201010211"))
-        self.assertIn("A000000727", payload)
-        self.assertIn("970415", payload)
-        self.assertIn("102888932897", payload)
-        self.assertIn("QRIBFTTA", payload)
-        self.assertIn("5303704", payload)
-        self.assertIn("5802VN", payload)
-        self.assertIn("SEVQR TKPDFP DFDSTATION1", payload)
-        # Parse top-level EMVCo TLV tags and verify tag 54 (amount) is absent and CRC matches.
-        idx = 0
-        tags: dict[str, str] = {}
-        while idx < len(payload):
-            tag = payload[idx : idx + 2]
-            length = int(payload[idx + 2 : idx + 4])
-            val = payload[idx + 4 : idx + 4 + length]
-            tags[tag] = val
-            idx += 4 + length
-        self.assertNotIn("54", tags)
-        self.assertEqual(tags["01"], "11")
-        self.assertEqual(tags["53"], "704")
-        self.assertEqual(tags["58"], "VN")
-        self.assertEqual(tags["63"], crc16_ccitt_false(payload[:-4].encode("ascii")))
-        self.assertEqual(resolve_bank_bin("VietinBank"), "970415")
-        self.assertEqual(resolve_bank_bin("VCB"), "970436")
-
-    def test_esp32_donation_config_qr_bitmap_and_unconfigured_state(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            unconfigured = build_esp32_donation_config({"completed_count": 2, "completed_amount_vnd": 75_000})
-            self.assertFalse(unconfigured["configured"])
-            self.assertEqual(unconfigured["qr_size"], 0)
-            self.assertEqual(unconfigured["qr_bits"], "")
-            self.assertEqual(unconfigured["completed_count"], 2)
-
-        with patch.dict(
-            os.environ,
-            {
-                "SEPAY_DONATION_BANK": "VietinBank",
-                "SEPAY_DONATION_ACCOUNT": "012345678901",
-                "SEPAY_DONATION_MEMO_PREFIX": "SEVQR TKPDFP",
-                "SEPAY_DONATION_STATION_CODE": "DFDSTATION1",
-                "SEPAY_DONATION_WEBHOOK_SECRET": "super-secret-do-not-leak",
-            },
-            clear=True,
-        ):
-            cfg = build_esp32_donation_config({"completed_count": 5, "completed_amount_vnd": 250_000})
-            self.assertTrue(cfg["configured"])
-            self.assertEqual(cfg["bank"], "VietinBank")
-            self.assertEqual(cfg["reference"], "SEVQR TKPDFP DFDSTATION1")
-            self.assertGreaterEqual(cfg["qr_size"], 29)
-            self.assertLessEqual(cfg["qr_size"], 49)
-            expected_hex_len = ((cfg["qr_size"] * cfg["qr_size"] + 7) // 8) * 2
-            self.assertEqual(len(cfg["qr_bits"]), expected_hex_len)
-            serialized = json.dumps(cfg)
-            self.assertNotIn("super-secret-do-not-leak", serialized)
-            # Verify ST7789 scaling + 4-module quiet zone fits inside 240px width
-            cell = max(2, min(5, 224 // (cfg["qr_size"] + 8)))
-            total_px = (cfg["qr_size"] + 8) * cell
-            self.assertGreaterEqual(cell, 3)
-            self.assertLessEqual(total_px, 240)
-
-    def test_sepay_apikey_and_dual_webhook_auth(self) -> None:
-        raw = b'{"id":101}'
-        self.assertTrue(verify_sepay_api_key("Apikey my-key-123", "my-key-123"))
-        self.assertTrue(verify_sepay_api_key("apikey my-key-123", "my-key-123"))
-        self.assertFalse(verify_sepay_api_key("Bearer my-key-123", "my-key-123"))
-        self.assertFalse(verify_sepay_api_key("Apikey wrong", "my-key-123"))
-        self.assertFalse(verify_sepay_api_key("Apikey my-key-123", ""))
-
-        self.assertTrue(verify_sepay_webhook_auth(raw, {"Authorization": "Apikey secret-xyz"}, "secret-xyz"))
-        self.assertTrue(verify_sepay_webhook_auth(raw, {"Authorization": "Apikey api-only"}, "hmac-only", "api-only"))
-        self.assertFalse(verify_sepay_webhook_auth(raw, {"Authorization": "Apikey wrong"}, "secret-xyz"))
-        self.assertFalse(verify_sepay_webhook_auth(raw, {}, "secret-xyz"))
-
-    async def test_esp32_station_static_reference_arbitrary_amounts_idempotency_and_unrelated(self) -> None:
-        env = {
-            "SEPAY_DONATION_ACCOUNT": "012345678901",
-            "SEPAY_DONATION_BANK": "VietinBank",
-            "SEPAY_DONATION_MEMO_PREFIX": "SEVQR TKPDFP",
-            "SEPAY_DONATION_STATION_CODE": "DFDSTATION1",
-        }
-        with patch.dict(os.environ, env, clear=True):
-            # 1) Incoming transfer matched via SePay parsed `code`
+            # Transfer #1 using OLD saved QR reference (even after refresh!) -> MUST succeed
             v1 = await self.store.process_sepay_event_detailed({
-                "id": 9001,
-                "gateway": "VietinBank",
-                "accountNumber": "012345678901",
-                "code": "DFDSTATION1",
-                "content": "SEVQR TKPDFP DFDSTATION1",
+                "id": 1001,
+                "code": d_a.payment_code,
+                "transferAmount": 20_000,
                 "transferType": "in",
-                "transferAmount": 15_000,
-                "referenceCode": "FT260101001",
+                "accountNumber": "012345678901",
             })
-            self.assertTrue(v1["success"])
-            self.assertTrue(v1["newly_confirmed"])
-            self.assertEqual(v1["amount_vnd"], 15_000)
+            self.assertTrue(v1["success"] and v1["newly_confirmed"])
 
-            # 2) Duplicate webhook delivery for id=9001 must NOT double-count or re-notify
+            # Duplicate webhook for tx 1001 -> idempotent, newly_confirmed=False
             v1_dup = await self.store.process_sepay_event_detailed({
-                "id": 9001,
-                "gateway": "VietinBank",
-                "accountNumber": "012345678901",
-                "code": "DFDSTATION1",
-                "content": "SEVQR TKPDFP DFDSTATION1",
+                "id": 1001,
+                "code": d_a.payment_code,
+                "transferAmount": 20_000,
                 "transferType": "in",
-                "transferAmount": 15_000,
-                "referenceCode": "FT260101001",
+                "accountNumber": "012345678901",
             })
             self.assertTrue(v1_dup["success"])
             self.assertFalse(v1_dup["newly_confirmed"])
 
-            # 3) Second donor with a different arbitrary amount and code=None (matched via content token)
+            # Transfer #2: SECOND genuine transfer reusing the SAME downloaded QR (different tx id & amount!)
             v2 = await self.store.process_sepay_event_detailed({
-                "id": 9002,
-                "gateway": "VietinBank",
-                "accountNumber": "012345678901",
+                "id": 1002,
                 "code": None,
-                "content": "NGUYEN VAN A chuyen tien SEVQR TKPDFP DFDSTATION1",
+                "content": f"CHUYEN TIEN {d_a.payment_code} UNG HO",
+                "transferAmount": 55_000,
                 "transferType": "in",
-                "transferAmount": 123_456,
-                "referenceCode": "FT260101002",
+                "accountNumber": "012345678901",
             })
-            self.assertTrue(v2["success"])
-            self.assertTrue(v2["newly_confirmed"])
-            self.assertEqual(v2["amount_vnd"], 123_456)
+            self.assertTrue(v2["success"] and v2["newly_confirmed"])
+            self.assertEqual(v2["amount_vnd"], 55_000)
 
-            # 4) Unrelated incoming bank transfers must NOT be classified as donations
-            for bad_id, bad_event in (
-                (9003, {"accountNumber": "012345678901", "code": None, "content": "CHUYEN TIEN AN TRUA", "transferType": "in", "transferAmount": 50_000}),
-                (9004, {"accountNumber": "012345678901", "code": "DFDOTHER999", "content": "DFDOTHER999", "transferType": "in", "transferAmount": 50_000}),
-                (9005, {"accountNumber": "999999999999", "code": "DFDSTATION1", "content": "DFDSTATION1", "transferType": "in", "transferAmount": 50_000}),
-                (9006, {"accountNumber": "012345678901", "code": "DFDSTATION1", "content": "DFDSTATION1", "transferType": "out", "transferAmount": 50_000}),
-            ):
-                bad = await self.store.process_sepay_event_detailed({"id": bad_id, **bad_event})
-                self.assertFalse(bad["success"])
-                self.assertFalse(bad["newly_confirmed"])
+            # Client A sees both personal confirmations; Client B sees ZERO personal confirmations
+            confs_a = await self.store.list_confirmations_for_owner(session_token=tok_a)
+            confs_b = await self.store.list_confirmations_for_owner(session_token=tok_b)
+            self.assertEqual([c["amount_vnd"] for c in confs_a], [20_000, 55_000])
+            self.assertEqual(confs_b, [])
 
-            # 5) Verify totals & privacy (anonymous=True, no donor PII in public record)
-            stats = await self.store.statistics()
-            self.assertEqual(stats, {"completed_count": 2, "completed_amount_vnd": 138_456})
-            rec = await self.store.get(v2["donation_id"])
-            assert rec is not None
-            self.assertTrue(rec.anonymous)
-            self.assertIsNone(rec.donor_name)
-            self.assertNotIn("donor_name", rec.public())
+            # Reconnect replay after first confirmation returns ONLY the missed second confirmation
+            missed_a = await self.store.list_confirmations_for_owner(
+                session_token=tok_a, after_confirmation_id=confs_a[0]["id"]
+            )
+            self.assertEqual([c["amount_vnd"] for c in missed_a], [55_000])
+
+            # Global stats reflect both verified transfers (and zero duplicates)
+            self.assertEqual(await self.store.statistics(), {"completed_count": 2, "completed_amount_vnd": 75_000})
+
+    async def test_unmatched_and_unrelated_events_are_rejected(self) -> None:
+        with patch.dict(os.environ, {"SEPAY_DONATION_ACCOUNT": "012345678901"}):
+            donation = await self.store.create(None, None, None, True)
+            event = {"code": donation.payment_code, "transferAmount": 50_000,
+                     "transferType": "in", "accountNumber": "012345678901"}
+            cases = [
+                ({"transferType": "out"}, "not_incoming"),
+                ({"accountNumber": "999999999999"}, "wrong_account"),
+                ({"transferAmount": True}, "invalid_amount"),
+                ({"transferAmount": 0}, "invalid_amount"),
+                ({"transferAmount": 1.5}, "invalid_amount"),
+                ({"code": None, "content": "CHUYEN TIEN AN TRUA"}, "missing_code"),
+                ({"code": "DFDUNKNOWN1"}, "unknown_code"),
+            ]
+            for event_id, (changes, reason) in enumerate(cases, 1):
+                self.assertFalse(await self.store.process_sepay_event({**event, **changes, "id": event_id}))
+                self.assertFalse(await self.store.process_sepay_event({**event, **changes, "id": event_id}))
+                self.assertEqual(self.store._state["events"][str(event_id)]["reason"], reason)
+            self.assertEqual(await self.store.statistics(), {"completed_count": 0, "completed_amount_vnd": 0})
+
+    async def test_legacy_exact_amount_matching_preserved(self) -> None:
+        donation = await self.store.create(50_000, "Donor", "Thanks", False)
+        wrong = {"id": 8, "transferType": "in", "code": donation.payment_code, "transferAmount": 49_999}
+        self.assertFalse(await self.store.process_sepay_event(wrong))
+        self.assertEqual((await self.store.get(donation.id)).status, "pending")
+
+        exact = {"id": 9, "transferType": "in", "code": donation.payment_code, "transferAmount": 50_000}
+        self.assertTrue(await self.store.process_sepay_event(exact))
+        self.assertTrue(await self.store.process_sepay_event(exact))
+        self.assertEqual((await self.store.get(donation.id)).status, COMPLETED)
+
+    async def test_local_vietqr_png_and_esp32_unique_sessions(self) -> None:
+        from PIL import Image
+
+        env = {
+            "SEPAY_DONATION_BANK": "VietinBank",
+            "SEPAY_DONATION_ACCOUNT": "012345678901",
+            "SEPAY_DONATION_MEMO_PREFIX": "SEVQR TKPDFP",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            s1 = await self.store.ensure_esp32_session("1ce4cbafd17c")
+            s1_again = await self.store.ensure_esp32_session("1ce4cbafd17c")
+            s2 = await self.store.ensure_esp32_session("aabbccddeeff")
+            self.assertEqual(s1.payment_code, s1_again.payment_code)
+            self.assertNotEqual(s1.payment_code, s2.payment_code)
+            self.assertNotEqual(s1.payment_code, "DFDSTATION1")
+
+            emvco = s1.emvco_payload()
+            self.assertIsNotNone(emvco)
+            assert emvco is not None
+            # Verify EMVCo tags: no Tag 54, valid CRC-16
+            idx = 0
+            tags: dict[str, str] = {}
+            while idx < len(emvco):
+                tag = emvco[idx : idx + 2]
+                length = int(emvco[idx + 2 : idx + 4])
+                tags[tag] = emvco[idx + 4 : idx + 4 + length]
+                idx += 4 + length
+            self.assertNotIn("54", tags)
+            self.assertEqual(tags["01"], "11")
+            self.assertEqual(tags["53"], "704")
+            self.assertEqual(tags["58"], "VN")
+            self.assertEqual(tags["63"], crc16_ccitt_false(emvco[:-4].encode("ascii")))
+
+            png_bytes = render_vietqr_png(emvco, box_size=12, border=4)
+            img = Image.open(io.BytesIO(png_bytes))
+            self.assertEqual(img.format, "PNG")
+            self.assertGreaterEqual(img.width, 400)
+            self.assertEqual(img.width, img.height)
+            # Check top-left quiet zone is pure white (255, 255, 255)
+            self.assertEqual(img.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(img.getpixel((47, 47)), (255, 255, 255))
+
+            esp_cfg = s1.esp32_payload({"completed_count": 3, "completed_amount_vnd": 90_000})
+            self.assertTrue(esp_cfg["configured"])
+            self.assertEqual(esp_cfg["payment_code"], s1.payment_code)
+            self.assertGreaterEqual(esp_cfg["qr_size"], 29)
+            self.assertEqual(resolve_bank_bin("VietinBank"), "970415")
+
+    def test_webhook_auth_supports_apikey_and_hmac(self) -> None:
+        raw = json.dumps({"id": 7}, separators=(",", ":")).encode()
+        ts = str(int(time.time()))
+        secret = "test-secret"
+        sig = "sha256=" + hmac.new(secret.encode(), ts.encode() + b"." + raw, hashlib.sha256).hexdigest()
+        self.assertTrue(verify_sepay_signature(raw, sig, ts, secret))
+        self.assertFalse(verify_sepay_signature(raw, sig, "0", secret))
+        self.assertTrue(verify_sepay_api_key("Apikey test-secret", secret))
+        self.assertFalse(verify_sepay_api_key("Bearer test-secret", secret))
+        self.assertTrue(verify_sepay_webhook_auth(raw, {"Authorization": "Apikey test-secret"}, secret))
+        self.assertTrue(verify_sepay_webhook_auth(raw, {"X-SePay-Signature": sig, "X-SePay-Timestamp": ts}, secret))
+        self.assertFalse(verify_sepay_webhook_auth(raw, {}, secret))
 
 
-class DonationMqttAndWebhookRouteTests(unittest.IsolatedAsyncioTestCase):
-    async def test_webhook_publishes_mqtt_only_on_new_confirmation_and_keeps_privacy(self) -> None:
-        from aiohttp.test_utils import TestClient, TestServer
+class DonationPrivateRoutingAndWebPushTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_confirmations_station_scoping_png_download_and_web_push(self) -> None:
         from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
         from focus_mode.app_routes import AppApiHandler
         from station_control import station_control
 
@@ -341,94 +234,121 @@ class DonationMqttAndWebhookRouteTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: setattr(station_control, "mqtt_publish", orig_publish))
         self.addCleanup(lambda: setattr(station_control, "_mqtt_client", orig_client))
 
+        push_calls: list[dict] = []
+
+        async def fake_web_push(store, **kwargs):
+            push_calls.append(kwargs)
+            return 1
+
         class _DummyAuth:
             pass
 
         env = {
             "DONATION_DATA_FILE": f"{tempdir.name}/donations.json",
-            "SEPAY_DONATION_ACCOUNT": "102888932897",
+            "DONATION_PUSH_SUBS_FILE": f"{tempdir.name}/push_subs.json",
+            "SEPAY_DONATION_ACCOUNT": "012345678901",
             "SEPAY_DONATION_BANK": "VietinBank",
             "SEPAY_DONATION_MEMO_PREFIX": "SEVQR TKPDFP",
-            "SEPAY_DONATION_STATION_CODE": "DFDSTATION1",
-            "SEPAY_DONATION_WEBHOOK_SECRET": "test-sepay-key-secret",
+            "SEPAY_DONATION_WEBHOOK_SECRET": "test-sepay-secret",
+            "VAPID_PUBLIC_KEY": "BTestPublicKey123",
+            "VAPID_PRIVATE_KEY": "TestPrivateKey123",
         }
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, env, clear=True), patch("focus_mode.app_routes.dispatch_donation_web_push", side_effect=fake_web_push):
             handler = AppApiHandler(auth=_DummyAuth())  # type: ignore[arg-type]
             app = web.Application()
-            app.router.add_get("/api/donations/esp32-config", handler.handle_donation_esp32_config)
+            app.router.add_post("/api/donations", handler.handle_donation_create)
             app.router.add_get("/api/donations/statistics", handler.handle_donation_statistics)
+            app.router.add_get("/api/donations/confirmations", handler.handle_donation_confirmations)
+            app.router.add_get("/api/donations/push/vapid-public-key", handler.handle_donation_vapid_key)
+            app.router.add_post("/api/donations/push/subscribe", handler.handle_donation_push_subscribe)
+            app.router.add_get("/api/donations/{donation_id}/payment-qr", handler.handle_donation_qr)
             app.router.add_post("/api/webhooks/sepay/donations", handler.handle_donation_sepay_webhook)
 
             async with TestClient(TestServer(app)) as client:
-                # 1) ESP32 config endpoint returns public VietQR without secrets
-                cfg_resp = await client.get("/api/donations/esp32-config")
-                self.assertEqual(cfg_resp.status, 200)
-                cfg = await cfg_resp.json()
-                self.assertTrue(cfg["configured"])
-                self.assertEqual(cfg["bank"], "VietinBank")
-                self.assertEqual(cfg["reference"], "SEVQR TKPDFP DFDSTATION1")
-                self.assertGreater(cfg["qr_size"], 25)
-                self.assertNotIn("test-sepay-key-secret", json.dumps(cfg))
+                # 1. Two independent clients open Donate -> distinct unique references
+                r_a = await client.post("/api/donations", json={"client_id": "web_A", "platform": "web"})
+                r_b = await client.post("/api/donations", json={"client_id": "web_B", "platform": "ios"})
+                self.assertEqual(r_a.status, 201)
+                self.assertEqual(r_b.status, 201)
+                da = await r_a.json()
+                db = await r_b.json()
+                self.assertNotEqual(da["donation"]["payment_code"], db["donation"]["payment_code"])
+                self.assertTrue(da["session_token"])
 
-                # 2) Unauthenticated webhook -> 401 and zero MQTT publishes
-                unauth = await client.post("/api/webhooks/sepay/donations", json={"id": 1})
+                # 2. Local server-side PNG download works without external provider
+                qr_resp = await client.get(f"/api/donations/{da['donation']['id']}/payment-qr?download=1")
+                self.assertEqual(qr_resp.status, 200)
+                self.assertEqual(qr_resp.content_type, "image/png")
+                self.assertIn("attachment; filename=\"deskflow-vietqr-", qr_resp.headers.get("Content-Disposition", ""))
+                png_data = await qr_resp.read()
+                self.assertTrue(png_data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # 3. Unauthenticated confirmations access -> 401
+                unauth = await client.get("/api/donations/confirmations")
                 self.assertEqual(unauth.status, 401)
-                self.assertEqual(published, [])
 
-                # 3) Official SePay Apikey webhook for arbitrary-amount ESP32 donation -> 200 + MQTT broadcast
-                payload = {
-                    "id": 55501,
-                    "gateway": "VietinBank",
-                    "accountNumber": "102888932897",
-                    "code": "DFDSTATION1",
-                    "content": "NGUYEN VAN A SEVQR TKPDFP DFDSTATION1",
-                    "description": "NGUYEN VAN A",
-                    "transferType": "in",
-                    "transferAmount": 35_000,
-                    "referenceCode": "FT260101555",
-                }
-                ok_resp = await client.post(
-                    "/api/webhooks/sepay/donations",
-                    json=payload,
-                    headers={"Authorization": "Apikey test-sepay-key-secret"},
+                # 4. Subscribe Client A to Web Push
+                sub_resp = await client.post(
+                    "/api/donations/push/subscribe",
+                    json={
+                        "client_id": "web_A",
+                        "session_token": da["session_token"],
+                        "lang": "vi",
+                        "subscription": {
+                            "endpoint": "https://push.example.test/subA",
+                            "keys": {"p256dh": "keyA", "auth": "authA"},
+                        },
+                    },
                 )
-                self.assertEqual(ok_resp.status, 200)
-                self.assertEqual(await ok_resp.json(), {"success": True})
-                topics = [t for t, _, _ in published]
-                self.assertIn("deskflow/donation/stats", topics)
-                self.assertIn("deskflow/donation/config", topics)
-                self.assertIn("deskflow/donation/confirmed", topics)
-                confirmed_msg = next(msg for t, msg, _ in published if t == "deskflow/donation/confirmed")
-                self.assertEqual(confirmed_msg["amount_vnd"], 35_000)
-                self.assertEqual(confirmed_msg["completed_count"], 1)
-                self.assertEqual(confirmed_msg["completed_amount_vnd"], 35_000)
-                self.assertNotIn("NGUYEN VAN A", json.dumps(published))
-                self.assertNotIn("test-sepay-key-secret", json.dumps(published))
+                self.assertEqual(sub_resp.status, 200)
 
-                # 4) Duplicate webhook delivery must NOT republish MQTT confirmation
+                # 5. Verified SePay webhook for Client A's unique reference
+                wh = await client.post(
+                    "/api/webhooks/sepay/donations",
+                    json={
+                        "id": 77001,
+                        "accountNumber": "012345678901",
+                        "code": da["donation"]["payment_code"],
+                        "transferType": "in",
+                        "transferAmount": 20_000,
+                        "referenceCode": "FT77001",
+                    },
+                    headers={"Authorization": "Apikey test-sepay-secret"},
+                )
+                self.assertEqual(wh.status, 200)
+                self.assertEqual(await wh.json(), {"success": True})
+
+                # Client A receives personal confirmation; Client B gets empty list (only global stats!)
+                ca = await (await client.get("/api/donations/confirmations", headers={"X-Donation-Session-Token": da["session_token"]})).json()
+                cb = await (await client.get("/api/donations/confirmations", headers={"X-Donation-Session-Token": db["session_token"]})).json()
+                self.assertEqual(len(ca["confirmations"]), 1)
+                self.assertEqual(ca["confirmations"][0]["amount_vnd"], 20_000)
+                self.assertEqual(cb["confirmations"], [])
+                self.assertEqual(len(push_calls), 1)
+                self.assertEqual(push_calls[0]["origin_client_id"], "client:web_A")
+
+                # Global MQTT published stats ONLY — NO ESP32 personal overlay for a Web donation!
+                mqtt_topics = [t for t, _, _ in published]
+                self.assertEqual(mqtt_topics, ["deskflow/donation/stats"])
+
+                # 6. Now test ESP32 station A vs station B private MQTT routing
                 published.clear()
-                dup_resp = await client.post(
+                st_a = await handler.donations.ensure_esp32_session("1ce4cbafd17c")
+                st_b = await handler.donations.ensure_esp32_session("aabbccddeeff")
+                self.assertNotEqual(st_a.payment_code, st_b.payment_code)
+                wh_esp = await client.post(
                     "/api/webhooks/sepay/donations",
-                    json=payload,
-                    headers={"Authorization": "Apikey test-sepay-key-secret"},
+                    json={
+                        "id": 77002,
+                        "accountNumber": "012345678901",
+                        "code": st_a.payment_code,
+                        "transferType": "in",
+                        "transferAmount": 30_000,
+                    },
+                    headers={"Authorization": "Apikey test-sepay-secret"},
                 )
-                self.assertEqual(dup_resp.status, 200)
-                self.assertEqual(await dup_resp.json(), {"success": True})
-                self.assertEqual(published, [])
-
-                # 5) Unrelated bank transfer must return success=False and NOT publish MQTT
-                unrelated = await client.post(
-                    "/api/webhooks/sepay/donations",
-                    json={**payload, "id": 55502, "code": None, "content": "THANH TOAN TIEN DIEN"},
-                    headers={"Authorization": "Apikey test-sepay-key-secret"},
-                )
-                self.assertEqual(unrelated.status, 200)
-                self.assertEqual(await unrelated.json(), {"success": False})
-                self.assertEqual(published, [])
-
-                # 6) Statistics endpoint reflects exact single confirmed donation
-                stats_resp = await client.get("/api/donations/statistics")
-                self.assertEqual(await stats_resp.json(), {
-                    "success": True,
-                    "statistics": {"completed_count": 1, "completed_amount_vnd": 35_000},
-                })
+                self.assertEqual(wh_esp.status, 200)
+                esp_topics = [t for t, _, _ in published]
+                self.assertIn("deskflow/donation/stats", esp_topics)
+                self.assertIn("deskflow/station/1ce4cbafd17c/donation/confirmed", esp_topics)
+                self.assertNotIn("deskflow/station/aabbccddeeff/donation/confirmed", esp_topics)

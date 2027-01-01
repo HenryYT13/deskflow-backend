@@ -916,13 +916,8 @@ class StationControlManager:
 
         return {"success": True, "view": self.current_screen_mode}
 
-    def publish_donation_update(
-        self,
-        stats: Dict[str, Any],
-        confirmed_amount_vnd: Optional[int] = None,
-        config_payload: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Broadcast verified donation stats, public ESP32 QR config, and anonymous confirmation."""
+    def publish_donation_stats(self, stats: Dict[str, Any]) -> None:
+        """Broadcast ONLY anonymous global aggregate donation statistics."""
         if not self._mqtt_client:
             return
         stats_msg = {
@@ -930,27 +925,55 @@ class StationControlManager:
             "completed_amount_vnd": int(stats.get("completed_amount_vnd") or 0),
         }
         self.mqtt_publish("deskflow/donation/stats", json.dumps(stats_msg, separators=(",", ":")), qos=1, retain=True)
-        if config_payload is not None:
-            self.mqtt_publish(
-                "deskflow/donation/config",
-                json.dumps(config_payload, ensure_ascii=False, separators=(",", ":")),
-                qos=1,
-                retain=True,
-            )
-        if confirmed_amount_vnd is not None and int(confirmed_amount_vnd) > 0:
-            # Privacy-preserving confirmation: never emit donor name, message, or bank details.
-            confirmed_msg = {
-                "amount_vnd": int(confirmed_amount_vnd),
-                "completed_count": stats_msg["completed_count"],
-                "completed_amount_vnd": stats_msg["completed_amount_vnd"],
-                "timestamp": int(time.time()),
-            }
-            self.mqtt_publish(
-                "deskflow/donation/confirmed",
-                json.dumps(confirmed_msg, separators=(",", ":")),
-                qos=1,
-                retain=False,
-            )
+
+    def publish_station_donation_session(self, station_id: str, session_payload: Dict[str, Any]) -> None:
+        """Publish a unique station-scoped VietQR session privately to that ESP32 station."""
+        if not self._mqtt_client or not station_id:
+            return
+        topic = f"deskflow/station/{station_id}/donation/session"
+        self.mqtt_publish(
+            topic,
+            json.dumps(session_payload, ensure_ascii=False, separators=(",", ":")),
+            qos=1,
+            retain=True,
+        )
+
+    def publish_station_donation_confirmed(
+        self,
+        *,
+        station_id: str,
+        confirmation_id: str,
+        amount_vnd: int,
+        stats: Dict[str, Any],
+        session_payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Publish a private verified donation confirmation ONLY to the originating ESP32 station."""
+        if not self._mqtt_client or not station_id or int(amount_vnd) <= 0:
+            return
+        if session_payload is not None:
+            self.publish_station_donation_session(station_id, session_payload)
+        confirmed_msg = {
+            "confirmation_id": confirmation_id,
+            "amount_vnd": int(amount_vnd),
+            "completed_count": int(stats.get("completed_count") or 0),
+            "completed_amount_vnd": int(stats.get("completed_amount_vnd") or 0),
+            "timestamp": int(time.time()),
+        }
+        self.mqtt_publish(
+            f"deskflow/station/{station_id}/donation/confirmed",
+            json.dumps(confirmed_msg, separators=(",", ":")),
+            qos=1,
+            retain=False,
+        )
+
+    def publish_donation_update(
+        self,
+        stats: Dict[str, Any],
+        confirmed_amount_vnd: Optional[int] = None,
+        config_payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Backward-compatible wrapper: publishes global stats only (never broadcasts private confirmations globally)."""
+        self.publish_donation_stats(stats)
 
     def close_tkb(self) -> Dict[str, Any]:
         return self.switch_view("main")

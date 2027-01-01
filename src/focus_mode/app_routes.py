@@ -18,10 +18,16 @@ from typing import Dict, Any, Optional
 import config
 from donations import (
     DonationStore,
-    build_esp32_donation_config,
-    fetch_vietqr_image,
+    render_vietqr_png,
     verify_sepay_signature,
     verify_sepay_webhook_auth,
+)
+from web_push import (
+    WebPushStore,
+    dispatch_donation_web_push,
+    get_vapid_public_key,
+    hash_token as hash_push_token,
+    is_web_push_configured,
 )
 import spotify_service
 import timetable
@@ -54,6 +60,7 @@ class AppApiHandler:
     def __init__(self, auth: FocusAuth):
         self.auth = auth
         self.donations = DonationStore()
+        self.web_push = WebPushStore()
         self._donation_create_window = (0.0, 0)
 
     async def _authenticate(self, request: web.Request, required_scope: Optional[str] = None) -> Dict[str, Any]:
@@ -107,12 +114,23 @@ class AppApiHandler:
         return web.json_response({"success": True, "status": "restart_scheduled"})
 
     # --- Donations ---
+    async def _optional_device_id(self, request: web.Request) -> Optional[str]:
+        auth_header = request.headers.get("Authorization")
+        if not auth_header:
+            return None
+        try:
+            device = await self.auth.authenticate_token(auth_header)
+            did = str(device.get("device_id") or "").strip()
+            return did or None
+        except Exception:
+            return None
+
     async def handle_donation_create(self, request: web.Request) -> web.Response:
         data = await self._parse_json(request)
         amount = data.get("amount_vnd")
         if amount is not None and (type(amount) is not int or not 1_000 <= amount <= 100_000_000):
             return error_response("invalid_donation_amount", status=400)
-        anonymous = bool(data.get("anonymous", False))
+        anonymous = bool(data.get("anonymous", True))
         donor_name = str(data.get("donor_name") or "").strip() or None
         message = str(data.get("message") or "").strip() or None
         if donor_name and len(donor_name) > 100:
@@ -126,8 +144,35 @@ class AppApiHandler:
         if count >= 120:
             return error_response("rate_limited", status=429)
         self._donation_create_window = start, count + 1
-        donation = await self.donations.create(amount, donor_name, message, anonymous)
-        return web.json_response({"success": True, "donation": donation.public(), "payment": donation.payment(self._request_base_url(request))}, status=201)
+
+        paired_device_id = await self._optional_device_id(request)
+        raw_client_id = str(data.get("client_id") or request.headers.get("X-DeskFlow-Client-Id") or "").strip()
+        origin_client_id = f"device:{paired_device_id}" if paired_device_id else (f"client:{raw_client_id}" if raw_client_id else None)
+        origin_platform = str(data.get("platform") or "").strip() or None
+        existing_token = str(data.get("session_token") or request.headers.get("X-Donation-Session-Token") or "").strip() or None
+        refresh = bool(data.get("refresh", False))
+        reuse_active = bool(data.get("reuse_active", bool(origin_client_id or existing_token))) and not refresh
+
+        donation, session_token = await self.donations.create_with_token(
+            amount_vnd=amount,
+            donor_name=donor_name,
+            message=message,
+            anonymous=anonymous,
+            origin_client_id=origin_client_id,
+            origin_platform=origin_platform,
+            existing_session_token=existing_token,
+            reuse_active=reuse_active,
+        )
+        return web.json_response(
+            {
+                "success": True,
+                "donation": donation.public(),
+                "payment": donation.payment(self._request_base_url(request)),
+                "session_token": session_token,
+            },
+            status=201,
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_donation_get(self, request: web.Request) -> web.Response:
         donation = await self.donations.get(request.match_info.get("donation_id", ""))
@@ -143,15 +188,18 @@ class AppApiHandler:
         donation = await self.donations.get(request.match_info.get("donation_id", ""))
         if donation is None:
             return error_response("donation_not_found", status=404)
-        provider_url = donation.vietqr_provider_url()
-        if provider_url is None:
+        emvco = donation.emvco_payload()
+        if emvco is None:
             return error_response("payment_instructions_unavailable", status=503)
         try:
-            image, content_type = await asyncio.to_thread(fetch_vietqr_image, provider_url)
+            image = await asyncio.to_thread(render_vietqr_png, emvco, box_size=12, border=4)
         except Exception:
-            logger.warning("[Donation] Provider QR image unavailable")
+            logger.warning("[Donation] Local VietQR PNG generation failed", exc_info=True)
             return error_response("payment_qr_unavailable", status=503)
-        return web.Response(body=image, content_type=content_type, headers={"Cache-Control": "private, max-age=60"})
+        headers = {"Cache-Control": "private, max-age=300"}
+        if request.query.get("download") in ("1", "true", "yes"):
+            headers["Content-Disposition"] = f'attachment; filename="deskflow-vietqr-{donation.payment_code}.png"'
+        return web.Response(body=image, content_type="image/png", headers=headers)
 
     async def handle_donation_history(self, request: web.Request) -> web.Response:
         data = await self._parse_json(request)
@@ -164,9 +212,66 @@ class AppApiHandler:
     async def handle_donation_statistics(self, request: web.Request) -> web.Response:
         return web.json_response({"success": True, "statistics": await self.donations.statistics()})
 
+    async def handle_donation_confirmations(self, request: web.Request) -> web.Response:
+        """Return private verified confirmations strictly for the originating client/device."""
+        session_token = str(request.headers.get("X-Donation-Session-Token") or request.query.get("session_token") or "").strip() or None
+        paired_device_id = await self._optional_device_id(request)
+        origin_client_id = f"device:{paired_device_id}" if paired_device_id else None
+        if not session_token and not origin_client_id:
+            return error_response("unauthorized", status=401)
+        try:
+            since = int(request.query.get("since") or 0)
+        except ValueError:
+            since = 0
+        after_id = str(request.query.get("after_id") or "").strip() or None
+        confirmations = await self.donations.list_confirmations_for_owner(
+            origin_client_id=origin_client_id,
+            session_token=session_token,
+            since=since,
+            after_confirmation_id=after_id,
+        )
+        return web.json_response(
+            {"success": True, "confirmations": confirmations},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_donation_vapid_key(self, request: web.Request) -> web.Response:
+        pub = get_vapid_public_key()
+        return web.json_response({
+            "success": True,
+            "configured": is_web_push_configured(),
+            "public_key": pub,
+        })
+
+    async def handle_donation_push_subscribe(self, request: web.Request) -> web.Response:
+        data = await self._parse_json(request)
+        session_token = str(data.get("session_token") or request.headers.get("X-Donation-Session-Token") or "").strip() or None
+        paired_device_id = await self._optional_device_id(request)
+        raw_client_id = str(data.get("client_id") or request.headers.get("X-DeskFlow-Client-Id") or "").strip()
+        origin_client_id = f"device:{paired_device_id}" if paired_device_id else (f"client:{raw_client_id}" if raw_client_id else None)
+        if not session_token and not origin_client_id:
+            return error_response("unauthorized", status=401)
+        subscription = data.get("subscription")
+        if not isinstance(subscription, dict):
+            return error_response("invalid_push_subscription", status=400)
+        lang = str(data.get("lang") or "vi")
+        try:
+            sub_id = self.web_push.upsert(
+                subscription=subscription,
+                origin_client_id=origin_client_id,
+                session_token_hash=hash_push_token(session_token),
+                lang=lang,
+            )
+        except ValueError:
+            return error_response("invalid_push_subscription", status=400)
+        return web.json_response({"success": True, "subscription_id": sub_id})
+
     async def handle_donation_esp32_config(self, request: web.Request) -> web.Response:
+        station_id = str(request.query.get("station_id") or "").strip() or "preview"
+        refresh = request.query.get("refresh") in ("1", "true", "yes")
+        donation = await self.donations.ensure_esp32_session(station_id, refresh=refresh)
         stats = await self.donations.statistics()
-        cfg = build_esp32_donation_config(stats)
+        cfg = donation.esp32_payload(stats)
         return web.json_response({"success": True, **cfg}, headers={"Cache-Control": "no-store"})
 
     async def handle_donation_sepay_webhook(self, request: web.Request) -> web.Response:
@@ -183,16 +288,44 @@ class AppApiHandler:
             return web.json_response({"success": False, "message": "Invalid payload"}, status=400)
         verdict = await self.donations.process_sepay_event_detailed(event)
         if verdict.get("newly_confirmed"):
+            stats = await self.donations.statistics()
+            origin_client_id = verdict.get("origin_client_id")
+            conf = verdict.get("confirmation") or {}
+            # 1. Global anonymous aggregate statistics ONLY (never personal confirmation!)
             try:
-                stats = await self.donations.statistics()
-                cfg = build_esp32_donation_config(stats)
-                station_control.publish_donation_update(
-                    stats=stats,
-                    confirmed_amount_vnd=verdict.get("amount_vnd"),
-                    config_payload=cfg,
+                station_control.publish_donation_stats(stats)
+                station_control.broadcast_sse_event("donation_stats", stats)
+            except Exception as exc:
+                logger.warning(f"[Donation] Failed to broadcast global stats: {exc}")
+
+            # 2. Private station-scoped MQTT confirmation ONLY to the originating ESP32 station
+            if isinstance(origin_client_id, str) and origin_client_id.startswith("esp32:"):
+                target_station = origin_client_id.split(":", 1)[1]
+                try:
+                    donation_obj = await self.donations.get(verdict["donation_id"])
+                    session_payload = donation_obj.esp32_payload(stats) if donation_obj else None
+                    station_control.publish_station_donation_confirmed(
+                        station_id=target_station,
+                        confirmation_id=conf.get("id", ""),
+                        amount_vnd=int(verdict.get("amount_vnd") or 0),
+                        stats=stats,
+                        session_payload=session_payload,
+                    )
+                except Exception as exc:
+                    logger.warning(f"[Donation] Failed to publish station confirmation: {exc}")
+
+            # 3. Private Web Push delivery ONLY to the originating client's subscriptions
+            try:
+                await dispatch_donation_web_push(
+                    self.web_push,
+                    origin_client_id=origin_client_id,
+                    session_token_hash=verdict.get("session_token_hash"),
+                    confirmation_id=conf.get("id", ""),
+                    donation_id=str(verdict.get("donation_id") or ""),
+                    amount_vnd=int(verdict.get("amount_vnd") or 0),
                 )
             except Exception as exc:
-                logger.warning(f"[Donation] Failed to broadcast confirmed donation over MQTT: {exc}")
+                logger.warning(f"[Donation] Web Push dispatch error: {exc}")
         return web.json_response({"success": bool(verdict.get("success"))})
 
     # --- Control / Alarm ---
@@ -2288,6 +2421,9 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     # HMAC before parsing the body and never exposes a provider secret to clients.
     app.router.add_post("/api/donations", handler.handle_donation_create)
     app.router.add_get("/api/donations/statistics", handler.handle_donation_statistics)
+    app.router.add_get("/api/donations/confirmations", handler.handle_donation_confirmations)
+    app.router.add_get("/api/donations/push/vapid-public-key", handler.handle_donation_vapid_key)
+    app.router.add_post("/api/donations/push/subscribe", handler.handle_donation_push_subscribe)
     app.router.add_get("/api/donations/esp32-config", handler.handle_donation_esp32_config)
     app.router.add_post("/api/donations/history", handler.handle_donation_history)
     app.router.add_get("/api/donations/{donation_id}/payment-qr", handler.handle_donation_qr)

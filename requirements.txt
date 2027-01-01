@@ -9,3 +9,4 @@ pocketbase
 psutil
 aiohttp
 qrcode[pil]
+pywebpush
