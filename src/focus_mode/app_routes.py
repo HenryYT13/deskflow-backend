@@ -93,7 +93,7 @@ class AppApiHandler:
         return web.json_response({
             "status": "healthy",
             "service": "deskflow-unified-backend",
-            "version": "2.4.1",
+            "version": "4.0.7",
             "mqtt_connected": bool(mqtt_st.get("connected")),
             "station_online": bool(mqtt_st.get("station_online")),
             "spotify_connected": bool(spotify_service.sp_client),
@@ -388,12 +388,20 @@ class AppApiHandler:
     async def handle_alarm_emergency_stop(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
         try:
-            res = await alarm_engine.emergency_stop()
-            res["station_online"] = station_control.is_station_online()
+            res = await station_control.emergency_stop_audio()
             return web.json_response(res)
         except AlarmPublishError as ape:
             logger.error(f"[AppAPI] Emergency stop MQTT publish error: {ape}")
-            return error_response("mqtt_publish_failed", status=503)
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
+
+    async def handle_alarm_test(self, request: web.Request) -> web.Response:
+        await self._authenticate(request, required_scope="control")
+        try:
+            res = await station_control.trigger_test_alarm()
+            return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Test alarm MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_audio_status(self, request: web.Request) -> web.Response:
         try:
@@ -827,7 +835,7 @@ class AppApiHandler:
         except ValueError as e:
             return error_response("invalid_clock_config", details=str(e), status=400)
 
-    # --- Buzzer & Alarm Schedule ---
+    # --- Audio & Alarm Schedule ---
     async def handle_alarm_buzz(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
         data = {}
@@ -839,8 +847,12 @@ class AppApiHandler:
         duration = data.get("duration", 250)
         if not isinstance(duration, int) or isinstance(duration, bool) or duration < 10 or duration > 5000:
             return error_response("invalid_buzz_duration", status=400)
-        res = await station_control.trigger_buzz(duration_ms=duration)
-        return web.json_response(res)
+        try:
+            res = await station_control.trigger_buzz(duration_ms=duration)
+            return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Buzz MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_morse_play(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
@@ -855,13 +867,21 @@ class AppApiHandler:
         freq = data.get("freq", 1000)
         if not isinstance(freq, int) or isinstance(freq, bool) or freq < 400 or freq > 4000:
             freq = 1000
-        res = await station_control.play_morse(pattern=pattern.strip(), unit_ms=unit_ms, freq=freq)
-        return web.json_response(res)
+        try:
+            res = await station_control.play_morse(pattern=pattern.strip(), unit_ms=unit_ms, freq=freq)
+            return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Morse play MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_morse_stop(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
-        res = await station_control.stop_morse()
-        return web.json_response(res)
+        try:
+            res = await station_control.stop_morse()
+            return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Morse stop MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_melody_presets(self, request: web.Request) -> web.Response:
         from midi_parser import get_preset_list
@@ -897,13 +917,23 @@ class AppApiHandler:
         elif not notes or not isinstance(notes, list):
             return error_response("missing_notes_or_preset", status=400)
 
-        res = await station_control.play_melody(notes=notes, title=title)
-        return web.json_response(res)
+        try:
+            res = await station_control.play_melody(notes=notes, title=title)
+            return web.json_response(res)
+        except ValueError as ve:
+            return error_response(str(ve), status=400)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Melody play MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_melody_stop(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
-        res = await station_control.stop_melody()
-        return web.json_response(res)
+        try:
+            res = await station_control.stop_melody()
+            return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Melody stop MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def _read_midi_request(self, request: web.Request):
         if request.content_type.startswith("multipart/"):
@@ -943,6 +973,9 @@ class AppApiHandler:
             res["note_count"] = len(notes)
             res["notes"] = notes[:240]
             return web.json_response(res)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Melody upload MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
         except Exception as e:
             return error_response(f"midi_parse_error: {str(e)}", status=400)
 
@@ -978,6 +1011,9 @@ class AppApiHandler:
             return web.json_response(res)
         except FileNotFoundError:
             return error_response("saved_melody_not_found", status=404)
+        except AlarmPublishError as ape:
+            logger.error(f"[AppAPI] Saved melody MQTT publish error: {ape}")
+            return error_response("mqtt_publish_failed", status=503, details={"playback_state": "failed", "message": str(ape)})
 
     async def handle_alarm_schedule(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
@@ -2442,6 +2478,7 @@ def register_app_routes(app: web.Application, auth: FocusAuth) -> None:
     app.router.add_post("/api/app/control/alarm/cancel", handler.handle_alarm_cancel)
     app.router.add_get("/api/app/control/audio/status", handler.handle_audio_status)
     app.router.add_post("/api/app/control/alarm/emergency-stop", handler.handle_alarm_emergency_stop)
+    app.router.add_post("/api/app/control/alarm/test", handler.handle_alarm_test)
     app.router.add_post("/api/app/control/alarm/confirm-awake", handler.handle_alarm_confirm_awake)
     app.router.add_post("/api/app/control/alarm/buzz", handler.handle_alarm_buzz)
     app.router.add_post("/api/app/control/alarm/schedule", handler.handle_alarm_schedule)

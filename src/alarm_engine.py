@@ -118,7 +118,16 @@ class AlarmEngine:
             logger.error(f"[AlarmEngine] MQTT publish failed with rc={msg_info.rc} ({err_str})")
             raise AlarmPublishError(f"MQTT publish failed: {err_str}", rc=msg_info.rc)
 
-        logger.info(f"[AlarmEngine] MQTT command '{payload.get('action')}' successfully enqueued (epoch={self._alarm_epoch}).")
+        if hasattr(msg_info, "wait_for_publish"):
+            try:
+                msg_info.wait_for_publish(timeout=1.5)
+            except (RuntimeError, ValueError) as wait_err:
+                logger.warning(f"[AlarmEngine] MQTT wait_for_publish warning: {wait_err}")
+
+        logger.info(
+            f"[AlarmEngine] MQTT command '{payload.get('action')}' published "
+            f"(cmd_id={payload.get('cmd_id', '-')}, epoch={self._alarm_epoch})."
+        )
 
     async def get_active_session_public(self) -> Dict[str, Any]:
         async with self._lock:
@@ -149,10 +158,11 @@ class AlarmEngine:
             res.update(base)
             return res
 
-    async def trigger_alarm(self, question: str, solution: int, session_id: Optional[str] = None) -> Dict[str, Any]:
+    async def trigger_alarm(self, question: str, solution: int, session_id: Optional[str] = None, cmd_id: Optional[str] = None) -> Dict[str, Any]:
         """Triggers or replaces an active math alarm."""
         async with self._lock:
             sid = session_id or str(uuid.uuid4())
+            cid = cmd_id or uuid.uuid4().hex[:12]
             target_epoch = self._alarm_epoch + 1
 
             new_session = AlarmSession(
@@ -168,6 +178,7 @@ class AlarmEngine:
                 "math_q": question,
                 "session_id": sid,
                 "epoch": target_epoch,
+                "cmd_id": cid,
             }
 
             try:
@@ -182,11 +193,11 @@ class AlarmEngine:
             self._emit_notify(
                 "alarm_ringing",
                 "DeskFlow Báo thức đang reo!",
-                f"Giải toán để tắt còi: {question}",
+                f"Giải toán để tắt âm báo thức: {question}",
                 "urgent",
             )
             logger.info(f"[AlarmEngine] Math Alarm triggered (session={sid}, epoch={target_epoch}, q='{question}')")
-            return {"success": True, "session_id": sid, "epoch": target_epoch}
+            return {"success": True, "session_id": sid, "epoch": target_epoch, "cmd_id": cid}
 
     async def solve_alarm(self, session_id: str, answer: int) -> Dict[str, Any]:
         """Validates solution and silences hardware if correct."""
@@ -355,15 +366,17 @@ class AlarmEngine:
             logger.info(f"[AlarmEngine] Math Alarm cancelled (session={session_id}, epoch={target_epoch})")
             return {"success": True, "epoch": target_epoch, "message": "Alarm cancelled."}
 
-    async def emergency_stop(self) -> Dict[str, Any]:
+    async def emergency_stop(self, cmd_id: Optional[str] = None) -> Dict[str, Any]:
         """Unconditionally silences hardware and clears any active session."""
         async with self._lock:
+            cid = cmd_id or uuid.uuid4().hex[:12]
             target_epoch = self._alarm_epoch + 1
             payload = {
                 "action": "stop_alarm",
                 "epoch": target_epoch,
                 "emergency": True,
                 "stop_all_audio": True,
+                "cmd_id": cid,
             }
 
             try:
@@ -377,22 +390,25 @@ class AlarmEngine:
             self._wakeup_state = "idle"
             self._wakeup_check_at = 0.0
             self._wakeup_deadline = 0.0
-            logger.info(f"[AlarmEngine] Emergency Stop executed (epoch={target_epoch})")
-            return {"success": True, "epoch": target_epoch, "message": "Emergency stop signal sent."}
+            logger.info(f"[AlarmEngine] Emergency Stop executed (epoch={target_epoch}, cmd_id={cid})")
+            return {"success": True, "epoch": target_epoch, "cmd_id": cid, "message": "Emergency stop signal sent."}
 
-    async def trigger_buzz(self, duration: int = 250) -> Dict[str, Any]:
-        """Triggers a short test buzz on the hardware buzzer."""
+    async def trigger_buzz(self, duration: int = 250, cmd_id: Optional[str] = None) -> Dict[str, Any]:
+        """Triggers a short test tone on the configured station speaker or buzzer."""
         async with self._lock:
+            cid = cmd_id or uuid.uuid4().hex[:12]
             payload = {
                 "action": "buzz",
                 "duration": max(50, min(5000, int(duration))),
+                "cmd_id": cid,
             }
             self._publish_alarm_mqtt(payload)
-            return {"success": True, "duration": payload["duration"]}
+            return {"success": True, "duration": payload["duration"], "cmd_id": cid}
 
-    async def play_morse(self, pattern: str, unit_ms: int = 60, freq: int = 1000) -> Dict[str, Any]:
+    async def play_morse(self, pattern: str, unit_ms: int = 60, freq: int = 1000, cmd_id: Optional[str] = None) -> Dict[str, Any]:
         """Sends a Morse code playback command to the ESP32 station."""
         async with self._lock:
+            cid = cmd_id or uuid.uuid4().hex[:12]
             cleaned_pattern = pattern.strip()[:500]
             unit = max(20, min(500, int(unit_ms)))
             frequency = max(400, min(4000, int(freq)))
@@ -401,16 +417,18 @@ class AlarmEngine:
                 "pattern": cleaned_pattern,
                 "unit_ms": unit,
                 "freq": frequency,
+                "cmd_id": cid,
             }
             self._publish_alarm_mqtt(payload)
             logger.info(f"[AlarmEngine] Morse playback dispatched: {len(cleaned_pattern)} symbols, unit={unit}ms")
-            return {"success": True, "pattern": cleaned_pattern, "unit_ms": unit, "freq": frequency}
+            return {"success": True, "pattern": cleaned_pattern, "unit_ms": unit, "freq": frequency, "cmd_id": cid}
 
-    async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody") -> Dict[str, Any]:
-        """Asks the ESP32 to play a MIDI melody on the buzzer/speaker."""
+    async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody", cmd_id: Optional[str] = None) -> Dict[str, Any]:
+        """Asks the ESP32 to play a MIDI melody on the speaker or buzzer."""
         async with self._lock:
+            cid = cmd_id or uuid.uuid4().hex[:12]
             clean_title = str(title or "Melody").strip()[:64] or "Melody"
-            payload: Dict[str, Any] = {"action": "melody_play", "title": clean_title}
+            payload: Dict[str, Any] = {"action": "melody_play", "title": clean_title, "cmd_id": cid}
             sanitized_notes: List[List[int]] = []
             if notes:
                 for pair in notes[:512]:
@@ -436,24 +454,28 @@ class AlarmEngine:
                 "title": clean_title,
                 "note_count": len(sanitized_notes),
                 "payload_bytes": payload_bytes,
+                "cmd_id": cid,
             }
 
-    async def stop_melody(self) -> Dict[str, Any]:
-        """Stops active buzzer melody playback immediately."""
+    async def stop_melody(self, cmd_id: Optional[str] = None) -> Dict[str, Any]:
+        """Stops active melody playback immediately."""
         async with self._lock:
-            self._publish_alarm_mqtt({"action": "melody_stop"})
+            cid = cmd_id or uuid.uuid4().hex[:12]
+            self._publish_alarm_mqtt({"action": "melody_stop", "cmd_id": cid})
             logger.info("[AlarmEngine] Melody stop dispatched.")
-            return {"success": True, "message": "Melody playback stopped."}
+            return {"success": True, "cmd_id": cid, "message": "Melody playback stopped."}
 
-    async def stop_morse(self) -> Dict[str, Any]:
+    async def stop_morse(self, cmd_id: Optional[str] = None) -> Dict[str, Any]:
         """Stops any active Morse code playback immediately."""
         async with self._lock:
+            cid = cmd_id or uuid.uuid4().hex[:12]
             payload = {
-                "action": "morse_stop"
+                "action": "morse_stop",
+                "cmd_id": cid,
             }
             self._publish_alarm_mqtt(payload)
             logger.info("[AlarmEngine] Morse stop dispatched.")
-            return {"success": True, "message": "Morse playback stopped."}
+            return {"success": True, "cmd_id": cid, "message": "Morse playback stopped."}
 
 
 # Global singleton instance

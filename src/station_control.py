@@ -328,6 +328,8 @@ class StationControlManager:
         self._last_spotify_cover: Optional[Dict[str, Any]] = None
         self._last_cover_push_ts: float = 0.0
         self._last_audio_ack: Optional[Dict[str, Any]] = None
+        self._audio_ack_waiters: Dict[str, Dict[str, Any]] = {}
+        self._last_audio_error: Optional[str] = None
 
     def _load_settings(self) -> None:
         try:
@@ -503,42 +505,114 @@ class StationControlManager:
 
     def on_audio_ack(self, data: Dict[str, Any]) -> None:
         """Records the latest hardware audio acknowledgement from deskflow/audio/ack."""
+        to_notify: List[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         with self._config_lock:
-            self._last_audio_ack = {
-                "command": str(data.get("command") or ""),
-                "ok": bool(data.get("ok", False)),
+            cmd = str(data.get("command") or "")
+            cmd_id = str(data.get("cmd_id") or "")
+            ok = bool(data.get("ok", False))
+            detail = str(data.get("detail") or "")
+            ack_entry = {
+                "cmd_id": cmd_id,
+                "command": cmd,
+                "ok": ok,
                 "source": str(data.get("source") or "none"),
-                "detail": str(data.get("detail") or ""),
+                "detail": detail,
                 "external_speaker": bool(data.get("external_speaker", False)),
                 "buzzer_enabled": bool(data.get("buzzer_enabled", True)),
                 "audio_muted": bool(data.get("audio_muted", False)),
+                "active_source": str(data.get("active_source") or "none"),
                 "received_at": time.time(),
             }
+            self._last_audio_ack = ack_entry
+            self._last_audio_error = None if ok else (detail or "hardware_rejected")
             if "buzzer_enabled" in data:
                 self.device_status["buzzer_enabled"] = bool(data.get("buzzer_enabled"))
             if "audio_muted" in data:
                 self.device_status["audio_muted"] = bool(data.get("audio_muted"))
+            if "external_speaker" in data:
+                self.device_status["external_speaker"] = bool(data.get("external_speaker"))
             if "active_source" in data:
                 self.device_status["audio_source"] = str(data.get("active_source") or "none")
+            # Keep playback flags immediately coherent with confirmed hardware ACKs
+            if ok:
+                if cmd == "melody_play":
+                    self.device_status["melody_playing"] = True
+                    self.device_status["morse_playing"] = False
+                elif cmd == "melody_stop":
+                    self.device_status["melody_playing"] = False
+                elif cmd == "morse_play":
+                    self.device_status["morse_playing"] = True
+                    self.device_status["melody_playing"] = False
+                elif cmd == "morse_stop":
+                    self.device_status["morse_playing"] = False
+                elif cmd == "math_alarm_trigger":
+                    self.device_status["alarm_active"] = True
+                    self.device_status["melody_playing"] = False
+                    self.device_status["morse_playing"] = False
+                elif cmd == "stop_alarm":
+                    self.device_status["alarm_active"] = False
+                    self.device_status["melody_playing"] = False
+                    self.device_status["morse_playing"] = False
+
+            # Wake matching async ACK waiters (exact cmd_id first, or command name for legacy firmware)
+            matched_keys: List[str] = []
+            for key, waiter in list(self._audio_ack_waiters.items()):
+                if (cmd_id and key == cmd_id) or (not cmd_id and waiter.get("command") == cmd):
+                    waiter["ack"] = dict(ack_entry)
+                    matched_keys.append(key)
+                    to_notify.append((waiter["loop"], waiter["event"]))
+            for k in matched_keys:
+                self._audio_ack_waiters.pop(k, None)
+
+        for loop, ev in to_notify:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     def get_audio_status(self) -> Dict[str, Any]:
         """Returns consolidated station audio state and latest MQTT ack."""
         with self._config_lock:
             online = self.is_station_online()
+            ext_spk = bool(self.device_status.get("external_speaker", False))
+            buzzer_en = bool(
+                self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
+            )
+            muted = bool(self.device_status.get("audio_muted", False))
+            mel_playing = bool(self.device_status.get("melody_playing", False))
+            morse_playing = bool(self.device_status.get("morse_playing", False))
+            alarm_active = bool(self.device_status.get("alarm_active", False))
+            audio_src = str(self.device_status.get("audio_source") or "none")
+            last_ack = dict(self._last_audio_ack) if self._last_audio_ack else None
+
+            if not online:
+                playback_state = "failed"
+                last_error = "station_offline"
+            elif mel_playing or morse_playing or alarm_active or audio_src not in ("", "none"):
+                playback_state = "playing"
+                last_error = None
+            elif last_ack and not last_ack.get("ok") and (time.time() - float(last_ack.get("received_at", 0))) < 20.0:
+                playback_state = "failed"
+                last_error = str(last_ack.get("detail") or "hardware_rejected")
+            else:
+                playback_state = "stopped"
+                last_error = self._last_audio_error if (last_ack and not last_ack.get("ok")) else None
+
             return {
                 "success": True,
                 "station_online": online,
-                "buzzer_enabled": bool(
-                    self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
-                ),
-                "audio_muted": bool(self.device_status.get("audio_muted", False)),
-                "external_speaker": bool(self.device_status.get("external_speaker", False)),
+                "buzzer_enabled": buzzer_en,
+                "audio_muted": muted,
+                "external_speaker": ext_spk,
+                "audio_output_mode": "speaker_i2s" if ext_spk else "buzzer",
                 "airplay": bool(self.device_status.get("airplay", False)),
-                "audio_source": str(self.device_status.get("audio_source") or "none"),
-                "melody_playing": bool(self.device_status.get("melody_playing", False)),
-                "morse_playing": bool(self.device_status.get("morse_playing", False)),
-                "alarm_active": bool(self.device_status.get("alarm_active", False)),
-                "last_audio_ack": dict(self._last_audio_ack) if self._last_audio_ack else None,
+                "audio_source": audio_src,
+                "melody_playing": mel_playing,
+                "morse_playing": morse_playing,
+                "alarm_active": alarm_active,
+                "playback_state": playback_state,
+                "last_error": last_error,
+                "last_audio_ack": last_ack,
             }
 
     def get_status(self) -> Dict[str, Any]:
@@ -1769,34 +1843,171 @@ class StationControlManager:
         }
 
     def _audio_dispatch_context(self) -> Dict[str, Any]:
+        ext_spk = bool(self.device_status.get("external_speaker", False))
         return {
             "station_online": self.is_station_online(),
+            "external_speaker": ext_spk,
+            "audio_output_mode": "speaker_i2s" if ext_spk else "buzzer",
             "buzzer_enabled": bool(
                 self.device_status.get("buzzer_enabled", self.device_settings.get("buzzer_enabled", True))
             ),
             "audio_muted": bool(self.device_status.get("audio_muted", False)),
         }
 
-    async def trigger_buzz(self, duration_ms: int = 250) -> Dict[str, Any]:
+    async def _dispatch_audio_with_ack(
+        self,
+        command: str,
+        is_stop: bool,
+        dispatch_coro,
+        wait_ack_timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Dispatches an audio MQTT command and optionally awaits hardware ACK confirmation."""
+        cmd_id = uuid.uuid4().hex[:12]
+        ctx = self._audio_dispatch_context()
+        # Only block awaiting live ESP32 ACK when connected to a real paho MQTT client and station is online,
+        # or when caller explicitly specifies wait_ack_timeout > 0 (e.g. ACK correlation tests).
+        should_wait = False
+        timeout_sec = 0.0
+        if wait_ack_timeout is not None:
+            should_wait = wait_ack_timeout > 0.0
+            timeout_sec = float(wait_ack_timeout)
+        elif (
+            ctx["station_online"]
+            and self._mqtt_client is not None
+            and getattr(type(self._mqtt_client), "__module__", "").startswith("paho.mqtt")
+        ):
+            should_wait = True
+            timeout_sec = 2.0
+
+        waiter_entry: Optional[Dict[str, Any]] = None
+        if should_wait:
+            loop = asyncio.get_running_loop()
+            ev = asyncio.Event()
+            waiter_entry = {"loop": loop, "event": ev, "command": command, "ack": None}
+            with self._config_lock:
+                self._audio_ack_waiters[cmd_id] = waiter_entry
+
+        try:
+            res = await dispatch_coro(cmd_id)
+        except Exception:
+            if waiter_entry is not None:
+                with self._config_lock:
+                    self._audio_ack_waiters.pop(cmd_id, None)
+            raise
+
+        ack_data: Optional[Dict[str, Any]] = None
+        if waiter_entry is not None:
+            try:
+                await asyncio.wait_for(waiter_entry["event"].wait(), timeout=timeout_sec)
+                ack_data = waiter_entry.get("ack")
+            except asyncio.TimeoutError:
+                ack_data = None
+            finally:
+                with self._config_lock:
+                    self._audio_ack_waiters.pop(cmd_id, None)
+
+        ctx = self._audio_dispatch_context()
+        acked = ack_data is not None
+        ack_ok = bool(ack_data.get("ok")) if ack_data is not None else None
+        ack_detail = str(ack_data.get("detail") or "") if ack_data is not None else ""
+        error_code: Optional[str] = None
+
+        if not ctx["station_online"]:
+            playback_state = "failed"
+            error_code = "station_offline"
+        elif acked:
+            if ack_ok:
+                playback_state = "stopped" if is_stop else "playing"
+            else:
+                playback_state = "failed"
+                error_code = ack_detail or "hardware_rejected"
+        elif should_wait:
+            playback_state = "failed"
+            error_code = "ack_timeout"
+        else:
+            if not is_stop and (not ctx["buzzer_enabled"] or ctx["audio_muted"]):
+                playback_state = "failed"
+                error_code = "audio_muted" if ctx["audio_muted"] else "buzzer_muted"
+            else:
+                playback_state = "stopped" if is_stop else "playing"
+
+        return {
+            **res,
+            **ctx,
+            "cmd_id": cmd_id,
+            "acked": acked,
+            "ack_ok": ack_ok,
+            "ack_detail": ack_detail,
+            "playback_state": playback_state,
+            "error": error_code,
+        }
+
+    async def trigger_buzz(self, duration_ms: int = 250, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
         dur = max(50, min(5000, duration_ms))
-        await alarm_engine.trigger_buzz(duration=dur)
-        return {"success": True, "duration_ms": dur, **self._audio_dispatch_context()}
+        res = await self._dispatch_audio_with_ack(
+            "buzz",
+            is_stop=False,
+            dispatch_coro=lambda cid: alarm_engine.trigger_buzz(duration=dur, cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
+        res["duration_ms"] = dur
+        return res
 
-    async def play_morse(self, pattern: str, unit_ms: int = 60, freq: int = 1000) -> Dict[str, Any]:
-        res = await alarm_engine.play_morse(pattern=pattern, unit_ms=unit_ms, freq=freq)
-        return {**res, **self._audio_dispatch_context()}
+    async def play_morse(self, pattern: str, unit_ms: int = 60, freq: int = 1000, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self._dispatch_audio_with_ack(
+            "morse_play",
+            is_stop=False,
+            dispatch_coro=lambda cid: alarm_engine.play_morse(pattern=pattern, unit_ms=unit_ms, freq=freq, cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
 
-    async def stop_morse(self) -> Dict[str, Any]:
-        res = await alarm_engine.stop_morse()
-        return {**res, **self._audio_dispatch_context()}
+    async def stop_morse(self, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self._dispatch_audio_with_ack(
+            "morse_stop",
+            is_stop=True,
+            dispatch_coro=lambda cid: alarm_engine.stop_morse(cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
 
-    async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody") -> Dict[str, Any]:
-        res = await alarm_engine.play_melody(notes=notes, title=title)
-        return {**res, **self._audio_dispatch_context()}
+    async def play_melody(self, notes: Optional[List[List[int]]] = None, title: str = "Melody", wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self._dispatch_audio_with_ack(
+            "melody_play",
+            is_stop=False,
+            dispatch_coro=lambda cid: alarm_engine.play_melody(notes=notes, title=title, cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
 
-    async def stop_melody(self) -> Dict[str, Any]:
-        res = await alarm_engine.stop_melody()
-        return {**res, **self._audio_dispatch_context()}
+    async def stop_melody(self, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self._dispatch_audio_with_ack(
+            "melody_stop",
+            is_stop=True,
+            dispatch_coro=lambda cid: alarm_engine.stop_melody(cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
+
+    async def emergency_stop_audio(self, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self._dispatch_audio_with_ack(
+            "stop_alarm",
+            is_stop=True,
+            dispatch_coro=lambda cid: alarm_engine.emergency_stop(cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
+
+    async def trigger_test_alarm(self, wait_ack_timeout: Optional[float] = None) -> Dict[str, Any]:
+        a = random.randint(10, 40)
+        b = random.randint(10, 40)
+        question = f"{a} + {b} = ?"
+        solution = a + b
+        self.device_status["math_active"] = True
+        self.device_status["current_math_answer"] = str(solution)
+        res = await self._dispatch_audio_with_ack(
+            "math_alarm_trigger",
+            is_stop=False,
+            dispatch_coro=lambda cid: alarm_engine.trigger_alarm(question=question, solution=solution, cmd_id=cid),
+            wait_ack_timeout=wait_ack_timeout,
+        )
+        res["question"] = question
+        return res
 
     def get_selected_display_device(self) -> Dict[str, Any]:
         with self._config_lock:

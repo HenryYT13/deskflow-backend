@@ -298,13 +298,104 @@ class AudioRoutesEndToEndTest(AioHTTPTestCase):
         self.assertTrue(estop_payload["emergency"])
         self.assertTrue(estop_payload["stop_all_audio"])
 
-        # 6. Audio status endpoint reflects online & ack state
-        station_control.on_audio_ack({"command": "stop_alarm", "ok": True, "source": "none", "detail": "emergency_stop"})
+        # 6. Audio status endpoint reflects online, speaker mode & ack state
+        station_control.on_audio_ack({"command": "stop_alarm", "ok": True, "source": "none", "detail": "emergency_stop", "external_speaker": True})
         ast = await self.client.get("/api/app/control/audio/status", headers=self.headers)
         self.assertEqual(ast.status, 200)
         ast_data = await ast.json()
         self.assertTrue(ast_data["station_online"])
+        self.assertEqual(ast_data["audio_output_mode"], "speaker_i2s")
+        self.assertEqual(ast_data["playback_state"], "stopped")
         self.assertEqual(ast_data["last_audio_ack"]["command"], "stop_alarm")
+
+        # 7. Test Alarm trigger + anti-oversleep solve flow
+        t_alarm = await self.client.post("/api/app/control/alarm/test", headers=self.headers)
+        self.assertEqual(t_alarm.status, 200)
+        t_body = await t_alarm.json()
+        self.assertTrue(t_body["success"])
+        self.assertEqual(t_body["playback_state"], "playing")
+        self.assertTrue(t_body["cmd_id"])
+        self.assertEqual(json.loads(self._mock_mqtt.published[-1]["payload"])["action"], "math_alarm_trigger")
+        # Emergency stop cleans up active test alarm
+        estop2 = await self.client.post("/api/app/control/alarm/emergency-stop", headers=self.headers)
+        self.assertEqual(estop2.status, 200)
+        self.assertEqual((await estop2.json())["playback_state"], "stopped")
+
+    async def test_audio_ack_correlation_and_failure_states(self):
+        import asyncio
+
+        # Correlated ACK success on play_melody
+        async def _send_ack_later():
+            await asyncio.sleep(0.05)
+            last_p = json.loads(self._mock_mqtt.published[-1]["payload"])
+            station_control.on_audio_ack({
+                "cmd_id": last_p["cmd_id"],
+                "command": "melody_play",
+                "ok": True,
+                "source": "melody",
+                "detail": "Ode to Joy",
+                "external_speaker": True,
+                "buzzer_enabled": True,
+                "audio_muted": False,
+                "active_source": "system_tone",
+            })
+
+        task = asyncio.create_task(_send_ack_later())
+        res = await station_control.play_melody(notes=[[440, 180]], title="Ode to Joy", wait_ack_timeout=1.0)
+        await task
+        self.assertTrue(res["acked"])
+        self.assertTrue(res["ack_ok"])
+        self.assertEqual(res["playback_state"], "playing")
+        self.assertIsNone(res["error"])
+
+        # Hardware-rejected ACK (muted) reports failed + exact error reason
+        async def _send_muted_ack():
+            await asyncio.sleep(0.05)
+            last_p = json.loads(self._mock_mqtt.published[-1]["payload"])
+            station_control.on_audio_ack({
+                "cmd_id": last_p["cmd_id"],
+                "command": "morse_play",
+                "ok": False,
+                "source": "morse",
+                "detail": "audio_muted",
+                "external_speaker": True,
+                "buzzer_enabled": True,
+                "audio_muted": True,
+                "active_source": "none",
+            })
+
+        task2 = asyncio.create_task(_send_muted_ack())
+        res2 = await station_control.play_morse(pattern="... --- ...", wait_ack_timeout=1.0)
+        await task2
+        self.assertTrue(res2["acked"])
+        self.assertFalse(res2["ack_ok"])
+        self.assertEqual(res2["playback_state"], "failed")
+        self.assertEqual(res2["error"], "audio_muted")
+
+        # Offline station reports failed + station_offline immediately
+        station_control.device_status["last_seen"] = time.time() - 120.0
+        off_resp = await self.client.post(
+            "/api/app/control/melody/play",
+            headers=self.headers,
+            json={"title": "Offline Test", "notes": [[440, 180]]},
+        )
+        self.assertEqual(off_resp.status, 200)
+        off_body = await off_resp.json()
+        self.assertFalse(off_body["station_online"])
+        self.assertEqual(off_body["playback_state"], "failed")
+        self.assertEqual(off_body["error"], "station_offline")
+
+        # Disconnected MQTT returns HTTP 503 with playback_state=failed
+        self._mock_mqtt._connected = False
+        err_resp = await self.client.post(
+            "/api/app/control/morse/play",
+            headers=self.headers,
+            json={"pattern": "... --- ..."},
+        )
+        self.assertEqual(err_resp.status, 503)
+        err_body = await err_resp.json()
+        self.assertEqual(err_body["error"]["code"], "mqtt_publish_failed")
+        self.assertEqual(err_body["error"]["playback_state"], "failed")
 
 
 if __name__ == "__main__":

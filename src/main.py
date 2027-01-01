@@ -782,6 +782,7 @@ async def handle_battery_event(alert_type: str, pct: int):
 mqtt_client.on_connect = on_connect
 mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
+mqtt_client.max_inflight_messages_set(64)
 mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
 if config.MQTT_USERNAME:
     mqtt_client.username_pw_set(config.MQTT_USERNAME, config.MQTT_PASSWORD or None)
@@ -893,6 +894,8 @@ class DeskFlowBot(discord.Client):
 
     async def telemetry_broadcast_task(self):
         tkb_ticks = 0
+        tel_ticks = 0
+        last_tkb_payload_str = ""
         psutil.cpu_percent(interval=None)
         while True:
             try:
@@ -934,8 +937,15 @@ class DeskFlowBot(discord.Client):
                     "selected_device_id": active_tel.get("selected_device_id"),
                     "source_online": is_selected_online
                 }
-                if mqtt_client and mqtt_client.is_connected():
-                    mqtt_publish_logged("deskflow/telemetry", json.dumps(payload, ensure_ascii=False), qos=1)
+                tel_ticks += 1
+                viewing_stats = (
+                    current_screen_mode == "stats"
+                    or device_status.get("active_view") == "stats"
+                )
+                # Ephemeral telemetry MUST use qos=0 and throttle when not viewing stats
+                # so it never backlogs Mosquitto's outbound queue behind audio/alarm commands.
+                if (viewing_stats or (tel_ticks % 2 == 0)) and mqtt_client and mqtt_client.is_connected():
+                    mqtt_publish_logged("deskflow/telemetry", json.dumps(payload, ensure_ascii=False), qos=0)
 
                 # (#117) Laptop Battery Threshold Protection Alert (>=80% unplug, 1..24% plug in)
                 if lp_bat and 0 < int(lp_bat) <= 100 and (is_selected_online or (time.time() - laptop_status.get("last_seen", 0)) < 15.0):
@@ -968,11 +978,14 @@ class DeskFlowBot(discord.Client):
                         self._last_laptop_bat_alert_kind = ""
 
                 tkb_ticks += 1
-                if tkb_ticks >= 5:
+                if tkb_ticks >= 30:
                     tkb_ticks = 0
                     tkb_payload = await build_tkb_payload()
                     if tkb_payload and mqtt_client and mqtt_client.is_connected():
-                        mqtt_publish_logged("deskflow/schedule", json.dumps(tkb_payload, ensure_ascii=False), qos=1)
+                        tkb_str = json.dumps(tkb_payload, ensure_ascii=False)
+                        if tkb_str != last_tkb_payload_str:
+                            last_tkb_payload_str = tkb_str
+                            mqtt_publish_logged("deskflow/schedule", tkb_str, qos=0)
             except Exception as e:
                 logger.error(f"[Telemetry Broadcast Error] {e}", exc_info=True)
             await asyncio.sleep(1.0)
