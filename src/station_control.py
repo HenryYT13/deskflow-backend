@@ -2250,16 +2250,28 @@ class StationControlManager:
         except Exception as e:
             logger.warning(f"[OTA] Could not read ota_meta.json: {e}")
 
-    def get_ota_firmware_path(self) -> Optional[str]:
+    def _variant_ota_dir(self, variant: str) -> str:
+        return os.path.join(self._ota_dir, "variants", variant)
+
+    def get_ota_firmware_path(self, requested_variant: Optional[str] = None) -> Optional[str]:
+        if requested_variant:
+            norm = ota_variants.normalize_variant(requested_variant)
+            if norm:
+                vpath = os.path.join(self._variant_ota_dir(norm), "firmware.bin")
+                if os.path.exists(vpath):
+                    return vpath
         bin_path = os.path.join(self._ota_dir, "firmware_latest.bin")
         return bin_path if os.path.exists(bin_path) else None
 
     def get_ota_manifest_path(self, requested_variant: Optional[str] = None) -> Optional[str]:
-        manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
-        if not os.path.exists(manifest_path):
-            return None
         if requested_variant:
             spec, _ = self.get_station_ota_target(requested_variant=requested_variant)
+            vpath = os.path.join(self._variant_ota_dir(spec.variant), "manifest.txt")
+            if os.path.exists(vpath):
+                return vpath
+            manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
+            if not os.path.exists(manifest_path):
+                return None
             cached_var = self._ota_status.get("firmware_variant")
             if cached_var and cached_var != spec.variant:
                 raise OtaCompatibilityError(
@@ -2267,7 +2279,9 @@ class StationControlManager:
                     f"Cached OTA manifest is for '{cached_var}', not requested variant '{spec.variant}'.",
                     {"cached_variant": cached_var, "requested_variant": spec.variant},
                 )
-        return manifest_path
+            return manifest_path
+        manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
+        return manifest_path if os.path.exists(manifest_path) else None
 
     def save_ota_manifest(
         self,
@@ -2285,6 +2299,10 @@ class StationControlManager:
         os.makedirs(self._ota_dir, exist_ok=True)
         manifest_path = os.path.join(self._ota_dir, "manifest_latest.txt")
         with open(manifest_path, "wb") as f:
+            f.write(manifest_bytes)
+        vdir = self._variant_ota_dir(spec.variant)
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "manifest.txt"), "wb") as f:
             f.write(manifest_bytes)
         meta_path = os.path.join(self._ota_dir, "ota_meta.json")
         self._ota_status.update({
@@ -2337,18 +2355,26 @@ class StationControlManager:
         )
 
     def validate_cached_ota_firmware(self, requested_variant: Optional[str] = None) -> Dict[str, Any]:
-        """Re-verifies the cached firmware_latest.bin on disk against the target station hardware."""
-        bin_path = self.get_ota_firmware_path()
+        """Re-verifies the cached firmware binary on disk against the target station hardware."""
+        spec, source = self.get_station_ota_target(requested_variant=requested_variant)
+        bin_path = self.get_ota_firmware_path(requested_variant=spec.variant)
         if not bin_path:
             raise FileNotFoundError("no_firmware_uploaded")
-        spec, source = self.get_station_ota_target(requested_variant=requested_variant)
         with open(bin_path, "rb") as f:
             binary_data = f.read()
-        expected_sha = self._ota_status.get("sha256")
+        meta_for_var = dict(self._ota_status)
+        vmeta_path = os.path.join(self._variant_ota_dir(spec.variant), "meta.json")
+        if os.path.exists(vmeta_path) and os.path.dirname(bin_path) == self._variant_ota_dir(spec.variant):
+            try:
+                with open(vmeta_path, "r", encoding="utf-8") as mf:
+                    meta_for_var.update(json.load(mf))
+            except Exception:
+                pass
+        expected_sha = meta_for_var.get("sha256")
         verified = ota_variants.validate_firmware_for_variant(
             binary_data=binary_data,
             spec=spec,
-            filename=str(self._ota_status.get("filename") or ""),
+            filename=str(meta_for_var.get("filename") or ""),
             expected_sha256=expected_sha if isinstance(expected_sha, str) and len(expected_sha) == 64 else None,
             station_ota_slot_bytes=self.device_status.get("ota_slot_bytes"),
         )
@@ -2376,6 +2402,10 @@ class StationControlManager:
         meta_path = os.path.join(self._ota_dir, "ota_meta.json")
         with open(bin_path, "wb") as f:
             f.write(binary_data)
+        vdir = self._variant_ota_dir(spec.variant)
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "firmware.bin"), "wb") as f:
+            f.write(binary_data)
         meta = {
             "has_firmware": True,
             "version": (version or "2.1.0").strip(),
@@ -2394,6 +2424,8 @@ class StationControlManager:
             "uploaded_at": int(time.time()),
         }
         with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        with open(os.path.join(vdir, "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
         self._ota_status.update(meta)
         return dict(self._ota_status)
@@ -2434,17 +2466,27 @@ class StationControlManager:
                 "is configured; use verified USB/esptool app-only flashing with the matched binary."
             )
 
+        station_fw = str(snap.get("fw_version") or "2.0.3")
+        latest_ver = str(self._ota_status.get("latest_version") or self._ota_status.get("version") or "")
+        update_available = bool(latest_ver and self._parse_semver(latest_ver) > self._parse_semver(station_fw))
+        target_variant = detected_hw["firmware_variant"] if detected_hw else None
+        has_manifest = bool(self.get_ota_manifest_path(requested_variant=target_variant) and self._ota_status.get("has_signed_manifest"))
+
         return {
             **self._ota_status,
-            "station_fw_version": snap.get("fw_version", "2.0.3"),
+            "station_fw_version": station_fw,
+            "latest_version": latest_ver or None,
+            "update_available": update_available,
+            "release_notes": self._ota_status.get("release_notes") or "",
+            "release_url": self._ota_status.get("release_url") or "",
             "station_online": bool(snap.get("station_online", False)),
             "detected_hardware": detected_hw,
             "cached_binary_compatible": cached_compatible,
             "compatibility_error": compatibility_error,
             "available_variants": list(FIRMWARE_VARIANTS.keys()),
-            "has_signed_manifest": bool(self.get_ota_manifest_path() and self._ota_status.get("has_signed_manifest")),
+            "has_signed_manifest": has_manifest,
             "ota_trust_root_key_id": ota_variants.DESKFLOW_OTA_TRUST_ROOT_KEY_ID,
-            "ota_verification_mode": "ecdsa_p256_manifest_v1" if self.get_ota_manifest_path() else "signed_manifest_required",
+            "ota_verification_mode": "ecdsa_p256_manifest_v1" if has_manifest else "signed_manifest_required",
             "ota_verification_note": verification_note,
         }
 
@@ -2470,6 +2512,11 @@ class StationControlManager:
         ok = self.mqtt_publish("deskflow/display", json.dumps(payload))
         self._ota_status["last_flash_at"] = int(time.time())
         self._ota_status["station_progress"] = "dispatched"
+        self._ota_status["station_progress_stage"] = "checking"
+        self._ota_status["station_progress_percent"] = 0
+        self._ota_status["station_progress_detail"] = "dispatched"
+        self._ota_status["station_progress_at"] = int(time.time())
+        has_manifest = bool(self.get_ota_manifest_path(requested_variant=verified["firmware_variant"]))
         return {
             "success": ok,
             "url": url,
@@ -2480,11 +2527,56 @@ class StationControlManager:
             "firmware_variant": verified["firmware_variant"],
             "sha256": verified["sha256"],
             "size_bytes": verified["size_bytes"],
-            "ota_verification_mode": "signed_manifest_required",
+            "has_signed_manifest": has_manifest,
+            "ota_verification_mode": "ecdsa_p256_manifest_v1" if has_manifest else "signed_manifest_required",
         }
 
-    def record_ota_progress(self, status: str) -> None:
+    def record_ota_progress(
+        self,
+        status: str,
+        stage: Optional[str] = None,
+        percent: Optional[int] = None,
+        detail: Optional[str] = None,
+    ) -> None:
         self._ota_status["station_progress"] = status
+        inferred_stage = stage
+        inferred_pct = percent
+        if not inferred_stage:
+            if status.startswith("downloading:"):
+                inferred_stage = "downloading"
+                m = re.search(r"(\d+)", status)
+                if m and inferred_pct is None:
+                    inferred_pct = max(0, min(100, int(m.group(1))))
+            elif status in ("verifying_manifest", "checking"):
+                inferred_stage = "checking"
+            elif status in ("verifying_sha256", "verifying"):
+                inferred_stage = "verifying"
+                if inferred_pct is None:
+                    inferred_pct = 100
+            elif status in ("installing", "applied"):
+                inferred_stage = "installing"
+                if inferred_pct is None:
+                    inferred_pct = 100
+            elif status == "rebooting":
+                inferred_stage = "rebooting"
+                if inferred_pct is None:
+                    inferred_pct = 100
+            elif status.startswith("failed:"):
+                inferred_stage = "failed"
+        self._ota_status["station_progress_stage"] = inferred_stage
+        self._ota_status["station_progress_percent"] = inferred_pct
+        self._ota_status["station_progress_detail"] = detail or status
+        self._ota_status["station_progress_at"] = int(time.time())
+        try:
+            self.broadcast_sse_event("ota_progress", {
+                "status": status,
+                "stage": inferred_stage,
+                "percent": inferred_pct,
+                "detail": detail or status,
+                "timestamp": self._ota_status["station_progress_at"],
+            })
+        except Exception:
+            pass
 
     @staticmethod
     def _parse_semver(ver: Optional[str]) -> tuple:
@@ -2569,6 +2661,7 @@ class StationControlManager:
         tag = str(rel.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV") or "0.0.0"
         release_url = str(rel.get("html_url") or "")
+        release_notes = str(rel.get("body") or "").strip()[:4000]
         assets = rel.get("assets") or []
 
         bin_asset, checksum_asset = ota_variants.select_release_asset(assets, spec)
@@ -2644,9 +2737,14 @@ class StationControlManager:
                     os.unlink(old_manifest)
             pulled = True
 
+        self._ota_status["latest_version"] = latest_ver
+        self._ota_status["release_url"] = release_url
+        self._ota_status["release_notes"] = release_notes
+        self._ota_status["checked_at"] = int(time.time())
+
         flashed = False
         flash_res: Optional[Dict[str, Any]] = None
-        if auto_flash and (update_available or force) and self.get_ota_firmware_path():
+        if auto_flash and (update_available or force) and self.get_ota_firmware_path(requested_variant=spec.variant):
             flash_res = self.trigger_ota_flash(public_base_url=public_base_url, variant=spec.variant)
             flashed = bool(flash_res.get("success"))
 
@@ -2657,6 +2755,7 @@ class StationControlManager:
             "latest_version": latest_ver,
             "tag_name": tag,
             "release_url": release_url,
+            "release_notes": release_notes,
             "asset_name": asset_name,
             "firmware_variant": spec.variant,
             "target_mcu": spec.target_mcu,
@@ -2665,6 +2764,7 @@ class StationControlManager:
             "detection_source": detection_source,
             "sha256": self._ota_status.get("sha256"),
             "sha256_verified": bool(self._ota_status.get("sha256_verified")),
+            "has_signed_manifest": bool(self._ota_status.get("has_signed_manifest")),
             "size_bytes": self._ota_status.get("size_bytes", 0),
             "update_available": update_available,
             "pulled": pulled,

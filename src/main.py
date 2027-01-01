@@ -602,7 +602,14 @@ def _handle_mqtt_message(client, userdata, msg):
         elif action == "confirm_awake":
             asyncio.run_coroutine_threadsafe(alarm_engine.confirm_awake(bypass_captcha=True), bot.loop)
         elif action == "ota_progress":
-            station_control.record_ota_progress(str(data.get("status") or "updating"))
+            raw_pct = data.get("percent")
+            pct = int(raw_pct) if isinstance(raw_pct, (int, float)) else None
+            station_control.record_ota_progress(
+                str(data.get("status") or "updating"),
+                stage=str(data.get("stage") or "") or None,
+                percent=pct,
+                detail=str(data.get("detail") or "") or None,
+            )
         elif action == "audio_ack":
             station_control.on_audio_ack(data)
     elif topic == "deskflow/audio/ack":

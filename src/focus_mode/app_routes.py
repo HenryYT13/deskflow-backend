@@ -730,10 +730,10 @@ class AppApiHandler:
             return error_response(str(ve), status=400)
 
     async def handle_ota_firmware_download(self, request: web.Request) -> web.Response:
-        bin_path = station_control.get_ota_firmware_path()
+        variant = request.query.get("variant")
+        bin_path = station_control.get_ota_firmware_path(requested_variant=variant)
         if not bin_path:
             return web.Response(status=404, text="No OTA firmware uploaded")
-        variant = request.query.get("variant")
         if variant:
             try:
                 station_control.validate_cached_ota_firmware(requested_variant=variant)
