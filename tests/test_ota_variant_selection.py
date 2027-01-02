@@ -568,6 +568,73 @@ if HAS_AIOHTTP:
             self.assertEqual(body["target"]["firmware_variant"], "esp32s3-standard")
             self.assertEqual(self.svc.device_settings["ota_firmware_variant"], "esp32s3-standard")
 
+        async def test_check_update_skips_unsigned_latest_release_and_picks_signed_release(self):
+            s3_bin = make_synthetic_esp_app_bin(chip_id=9, size=50_000)
+            s3_sha = hashlib.sha256(s3_bin).hexdigest()
+            asset_name = "DeskFlow-4.0.8-esp32s3-speaker-airplay-experimental.bin"
+            manifest_name = "DeskFlow-4.0.8-esp32s3-speaker-airplay-experimental.manifest"
+            sums_txt = f"{s3_sha}  {asset_name}\n".encode("utf-8")
+
+            unsigned_latest = {
+                "tag_name": "v4.0.11",
+                "draft": False,
+                "prerelease": False,
+                "html_url": "https://github.com/HenryYT13/deskflow-app/releases/tag/v4.0.11",
+                "assets": [
+                    {"name": "esp32-s3.bin", "url": "https://api.github.com/assets/991"},
+                ],
+            }
+            signed_v408 = {
+                "tag_name": "v4.0.8",
+                "draft": False,
+                "prerelease": False,
+                "html_url": "https://github.com/HenryYT13/deskflow-app/releases/tag/v4.0.8",
+                "body": "Signed v4.0.8 release",
+                "assets": [
+                    {"name": asset_name, "url": "https://api.github.com/assets/801"},
+                    {"name": manifest_name, "url": "https://api.github.com/assets/802"},
+                    {"name": "SHA256SUMS.txt", "url": "https://api.github.com/assets/803"},
+                ],
+            }
+
+            async def fake_get(url, headers=None):
+                m = MagicMock(status_code=200)
+                if url.endswith("/releases/latest"):
+                    m.json.return_value = unsigned_latest
+                else:
+                    m.json.return_value = [unsigned_latest, signed_v408]
+                return m
+
+            async def fake_dl(client, asset, gh_tok):
+                if asset["name"] == "SHA256SUMS.txt":
+                    return sums_txt
+                if asset["name"] == asset_name:
+                    return s3_bin
+                if asset["name"] == manifest_name:
+                    return b"DeskFlow OTA 1\n"
+                raise AssertionError(f"Unexpected asset downloaded: {asset['name']}")
+
+            mock_client_instance = AsyncMock()
+            mock_client_instance.get = AsyncMock(side_effect=fake_get)
+            mock_client_ctx = MagicMock()
+            mock_client_ctx.__aenter__ = AsyncMock(return_value=mock_client_instance)
+            mock_client_ctx.__aexit__ = AsyncMock(return_value=False)
+
+            with patch("station_control.httpx.AsyncClient", return_value=mock_client_ctx), \
+                 patch.object(self.svc, "_download_github_asset", side_effect=fake_dl), \
+                 patch.object(self.svc, "save_ota_manifest", return_value={"security_version": 5}):
+                resp = await self.client.post(
+                    "/api/app/control/ota/check-update",
+                    headers=self.auth_headers,
+                    json={"auto_pull": True, "auto_flash": False, "force": True, "variant": "esp32s3-speaker-airplay"},
+                )
+                self.assertEqual(resp.status, 200)
+                body = await resp.json()
+                self.assertEqual(body["latest_version"], "4.0.8")
+                self.assertEqual(body["asset_name"], asset_name)
+                self.assertEqual(body["sha256"], s3_sha)
+                self.assertTrue(body["sha256_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

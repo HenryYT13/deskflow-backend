@@ -2658,14 +2658,54 @@ class StationControlManager:
                 raise RuntimeError(f"github_release_check_failed_http_{rel_resp.status_code}")
             rel = rel_resp.json()
 
+            def _try_pick_assets(release_obj: Dict[str, Any]):
+                r_assets = release_obj.get("assets") or []
+                b_asset, c_asset = ota_variants.select_release_asset(r_assets, spec)
+                m_asset = ota_variants.select_release_manifest_asset(r_assets, spec)
+                return b_asset, c_asset, m_asset
+
+            bin_asset = None
+            checksum_asset = None
+            manifest_asset = None
+            latest_err: Optional[Exception] = None
+            try:
+                bin_asset, checksum_asset, manifest_asset = _try_pick_assets(rel)
+            except OtaCompatibilityError as exc:
+                latest_err = exc
+
+            # If /releases/latest lacks a variant-matched binary or signed manifest
+            # (e.g., an unsigned branch release), scan recent stable releases for
+            # the highest semver release with both a compatible .bin and .manifest.
+            if bin_asset is None or manifest_asset is None:
+                list_resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/releases?per_page=15",
+                    headers=headers,
+                )
+                if list_resp.status_code == 200 and isinstance(list_resp.json(), list):
+                    candidates = []
+                    for cand in list_resp.json():
+                        if cand.get("draft") or cand.get("prerelease"):
+                            continue
+                        try:
+                            cb, cc, cm = _try_pick_assets(cand)
+                        except OtaCompatibilityError:
+                            continue
+                        if cb is not None and cm is not None:
+                            cver = str(cand.get("tag_name") or "").strip().lstrip("vV")
+                            candidates.append((self._parse_semver(cver), cand, cb, cc, cm))
+                    if candidates:
+                        candidates.sort(key=lambda item: item[0], reverse=True)
+                        _, rel, bin_asset, checksum_asset, manifest_asset = candidates[0]
+
+            if bin_asset is None:
+                if latest_err is not None:
+                    raise latest_err
+                raise FileNotFoundError("no_app_bin_asset_in_latest_release")
+
         tag = str(rel.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV") or "0.0.0"
         release_url = str(rel.get("html_url") or "")
         release_notes = str(rel.get("body") or "").strip()[:4000]
-        assets = rel.get("assets") or []
-
-        bin_asset, checksum_asset = ota_variants.select_release_asset(assets, spec)
-        manifest_asset = ota_variants.select_release_manifest_asset(assets, spec)
         asset_name = str(bin_asset.get("name") or "")
         if not asset_name or not (bin_asset.get("url") or bin_asset.get("browser_download_url")):
             raise FileNotFoundError("no_app_bin_asset_in_latest_release")
