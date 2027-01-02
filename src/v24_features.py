@@ -68,6 +68,163 @@ def delete_custom_formula(formula_id: str) -> bool:
     return True
 
 
+# --- SGK Kết nối tri thức (2027) Formula Catalog ---
+_KNTT_BANDS = [
+    {"id": "k1-k5", "label": "K1 - K5", "subtitle": "Tiểu học", "grades": [1, 2, 3, 4, 5]},
+    {"id": "k6-k9", "label": "K6 - K9", "subtitle": "THCS", "grades": [6, 7, 8, 9]},
+    {"id": "k10-k12", "label": "K10 - K12", "subtitle": "THPT", "grades": [10, 11, 12]},
+]
+_KNTT_SUBJECT_ORDER = [
+    ("Toán", "Toán"),
+    ("Khoa học tự nhiên", "KHTN"),
+    ("Công nghệ", "Công nghệ"),
+    ("Tin học", "Tin học"),
+    ("Vật lí", "Vật lí"),
+    ("Hóa học", "Hóa học"),
+    ("Sinh học", "Sinh học"),
+]
+_KNTT_SHORT_MAP = dict(_KNTT_SUBJECT_ORDER)
+_KNTT_CACHE: dict[str, Any] | None = None
+
+
+def _resolve_kntt_files() -> list[Path]:
+    candidates = [
+        DATA_DIR,
+        Path(__file__).resolve().parents[1] / "data",
+    ]
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for base in candidates:
+        if not base.exists():
+            continue
+        for p in sorted(base.glob("cong_thuc_*_KNTT.json")):
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                files.append(rp)
+    return files
+
+
+def _load_kntt_data() -> dict[str, Any]:
+    global _KNTT_CACHE
+    if _KNTT_CACHE is not None:
+        return _KNTT_CACHE
+
+    items: list[dict[str, Any]] = []
+    con_thieu: list[dict[str, Any]] = []
+    luu_y = ""
+    for path in _resolve_kntt_files():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        tk = raw.get("thong_ke") or {}
+        if tk.get("luu_y") and not luu_y:
+            luu_y = str(tk.get("luu_y"))
+        for miss in tk.get("con_thieu") or []:
+            con_thieu.append(miss)
+        for row in raw.get("cong_thuc_flat") or []:
+            mon = str(row.get("mon") or "").strip()
+            lop = int(row.get("lop") or 0)
+            if not mon or lop < 1 or lop > 12:
+                continue
+            short_mon = _KNTT_SHORT_MAP.get(mon, mon)
+            items.append({
+                "id": str(row.get("id") or f"KNTT-{lop}-{len(items)+1}"),
+                "grade": lop,
+                "subject": mon,
+                "subject_short": short_mon,
+                "volume": row.get("tap"),
+                "category": str(row.get("phan_loai") or ""),
+                "chapter": str(row.get("chu_de") or ""),
+                "title": str(row.get("ten") or ""),
+                "formula": str(row.get("cong_thuc") or ""),
+                "note": str(row.get("ghi_chu") or ""),
+                "status": str(row.get("trang_thai") or ""),
+            })
+
+    order_rank = {name: idx for idx, (name, _) in enumerate(_KNTT_SUBJECT_ORDER)}
+    grades_map: dict[str, dict[str, Any]] = {}
+    for band in _KNTT_BANDS:
+        for g in band["grades"]:
+            g_items = [x for x in items if x["grade"] == g]
+            subj_counts: dict[str, int] = {}
+            for x in g_items:
+                subj_counts[x["subject"]] = subj_counts.get(x["subject"], 0) + 1
+            subjects_list = [
+                {
+                    "name": s,
+                    "short_name": _KNTT_SHORT_MAP.get(s, s),
+                    "count": subj_counts[s],
+                }
+                for s in sorted(subj_counts.keys(), key=lambda s: (order_rank.get(s, 99), s))
+            ]
+            grades_map[str(g)] = {
+                "grade": g,
+                "label": f"Khối {g}",
+                "band": band["id"],
+                "count": len(g_items),
+                "available": len(g_items) > 0,
+                "subjects": subjects_list,
+            }
+
+    bands_summary = []
+    for band in _KNTT_BANDS:
+        cnt = sum(grades_map[str(g)]["count"] for g in band["grades"])
+        bands_summary.append({
+            "id": band["id"],
+            "label": band["label"],
+            "subtitle": band["subtitle"],
+            "grades": band["grades"],
+            "count": cnt,
+            "available": cnt > 0,
+        })
+
+    _KNTT_CACHE = {
+        "catalog": {
+            "edition": "SGK Kết nối tri thức với cuộc sống (2027)",
+            "total_count": len(items),
+            "bands": bands_summary,
+            "grades": grades_map,
+            "con_thieu": con_thieu,
+            "note": luu_y,
+        },
+        "items": items,
+    }
+    return _KNTT_CACHE
+
+
+def get_kntt_catalog() -> dict[str, Any]:
+    return _load_kntt_data()["catalog"]
+
+
+def query_kntt_formulas(
+    grade: int | None = None,
+    subject: str | None = None,
+    q: str | None = None,
+) -> list[dict[str, Any]]:
+    items = _load_kntt_data()["items"]
+    out = items
+    if grade is not None:
+        out = [x for x in out if x["grade"] == grade]
+    if subject:
+        s_norm = subject.strip().lower()
+        out = [
+            x for x in out
+            if x["subject"].lower() == s_norm or x["subject_short"].lower() == s_norm
+        ]
+    if q:
+        q_norm = q.strip().lower()
+        out = [
+            x for x in out
+            if q_norm in x["title"].lower()
+            or q_norm in x["formula"].lower()
+            or q_norm in x["chapter"].lower()
+            or q_norm in x["note"].lower()
+        ]
+    return out
+
+
 # --- #167 Teacher Directory ---
 def get_teachers() -> list[dict[str, Any]]:
     return _load_state().get("teachers", [])

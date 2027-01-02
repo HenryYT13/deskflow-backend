@@ -2149,12 +2149,53 @@ class AppApiHandler:
     async def handle_formulas_get(self, request: web.Request) -> web.Response:
         from src import v24_features
         custom = v24_features.get_custom_formulas()
-        return web.json_response({
+        kntt_catalog = v24_features.get_kntt_catalog()
+        grade_param = (request.query.get("grade") or "").strip()
+        subject_param = (request.query.get("subject") or "").strip() or None
+        q_param = (request.query.get("q") or "").strip() or None
+        include_kntt = (request.query.get("include_kntt") or "").strip().lower() in ("1", "true", "yes")
+
+        grade_int = None
+        if grade_param:
+            try:
+                grade_int = int(grade_param)
+            except ValueError:
+                return error_response("invalid_grade", status=400)
+
+        payload: Dict[str, Any] = {
             "success": True,
             "formulas": custom + timetable.QUICK_FORMULAS,
             "custom_formulas": custom,
             "elements": timetable.PERIODIC_ELEMENTS,
-        })
+            "kntt_catalog": kntt_catalog,
+        }
+        if include_kntt or grade_int is not None or subject_param is not None or q_param is not None:
+            payload["kntt_items"] = v24_features.query_kntt_formulas(
+                grade=grade_int,
+                subject=subject_param,
+                q=q_param,
+            )
+        return web.json_response(payload)
+
+    def _publish_custom_formulas_mqtt(self, items: list) -> None:
+        try:
+            compact = [
+                {
+                    "s": str(it.get("subject") or "Khác")[:20],
+                    "t": str(it.get("title") or "")[:44],
+                    "f": str(it.get("formula") or "")[:110],
+                    "n": str(it.get("note") or "")[:90],
+                }
+                for it in (items or [])[:12]
+            ]
+            station_control.mqtt_publish(
+                "deskflow/display",
+                json.dumps({"action": "custom_formulas_sync", "items": compact}, ensure_ascii=False),
+                qos=0,
+                retain=False,
+            )
+        except Exception:
+            pass
 
     async def handle_formulas_custom_post(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
@@ -2170,14 +2211,19 @@ class AppApiHandler:
             formula=formula,
             note=str(data.get("note") or ""),
         )
-        return web.json_response({"success": True, "item": item, "custom_formulas": v24_features.get_custom_formulas()})
+        all_custom = v24_features.get_custom_formulas()
+        self._publish_custom_formulas_mqtt(all_custom)
+        return web.json_response({"success": True, "item": item, "custom_formulas": all_custom})
 
     async def handle_formulas_custom_delete(self, request: web.Request) -> web.Response:
         await self._authenticate(request, required_scope="control")
         from src import v24_features
         fid = request.match_info.get("id", "")
         ok = v24_features.delete_custom_formula(fid)
-        return web.json_response({"success": ok, "custom_formulas": v24_features.get_custom_formulas()})
+        all_custom = v24_features.get_custom_formulas()
+        if ok:
+            self._publish_custom_formulas_mqtt(all_custom)
+        return web.json_response({"success": ok, "custom_formulas": all_custom})
 
     async def handle_teachers_get(self, request: web.Request) -> web.Response:
         from src import v24_features
